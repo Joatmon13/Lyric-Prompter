@@ -55,7 +55,7 @@ fun SetlistDetailScreen(
     modifier: Modifier = Modifier,
     viewModel: SetlistViewModel = hiltViewModel(),
     onBackClick: () -> Unit,
-    onStartSetlist: () -> Unit,
+    onStartSetlist: (String) -> Unit,
     onSongClick: (String) -> Unit
 ) {
     val setlist by viewModel.currentSetlist.collectAsStateWithLifecycle()
@@ -101,7 +101,7 @@ fun SetlistDetailScreen(
             // Start setlist button
             if (songs.isNotEmpty()) {
                 Button(
-                    onClick = onStartSetlist,
+                    onClick = { onStartSetlist(songs.first().id) },
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(16.dp)

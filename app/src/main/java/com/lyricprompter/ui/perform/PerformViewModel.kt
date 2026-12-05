@@ -6,17 +6,21 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.lyricprompter.audio.routing.AudioRouter
 import com.lyricprompter.audio.tts.CountInPlayer
+import com.lyricprompter.audio.tts.PromptAudioCache
 import com.lyricprompter.audio.tts.PromptSpeaker
-import com.lyricprompter.audio.vosk.VoskEngine
+import com.lyricprompter.data.repository.SetlistRepository
 import com.lyricprompter.data.repository.SettingsRepository
 import com.lyricprompter.data.repository.SongRepository
 import com.lyricprompter.diagnostics.DiagnosticLogger
 import com.lyricprompter.domain.model.PerformanceState
 import com.lyricprompter.domain.model.PerformanceStatus
-import com.lyricprompter.domain.model.Song
-import com.lyricprompter.tracking.PositionTracker
-import com.lyricprompter.tracking.PromptEvent
+import com.lyricprompter.domain.usecase.ProcessLyricsUseCase
+import com.lyricprompter.tracking.PrompterMode
+import com.lyricprompter.tracking.SyncedPromptEvent
+import com.lyricprompter.tracking.SyncedPrompter
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -28,60 +32,124 @@ import javax.inject.Inject
 class PerformViewModel @Inject constructor(
     savedStateHandle: SavedStateHandle,
     private val songRepository: SongRepository,
-    private val voskEngine: VoskEngine,
-    private val positionTracker: PositionTracker,
+    private val setlistRepository: SetlistRepository,
     private val promptSpeaker: PromptSpeaker,
+    private val promptAudioCache: PromptAudioCache,
     private val countInPlayer: CountInPlayer,
     private val audioRouter: AudioRouter,
     private val diagnosticLogger: DiagnosticLogger,
-    private val settingsRepository: SettingsRepository
+    private val settingsRepository: SettingsRepository,
+    private val keyEventBus: PerformKeyEventBus,
+    private val processLyricsUseCase: ProcessLyricsUseCase
 ) : ViewModel() {
 
     companion object {
         private const val TAG = "LP.Session"
     }
 
-    private var sessionStartTime: Long = 0
-    private var promptedCount = 0
-    private var skippedCount = 0
+    private val syncedPrompter = SyncedPrompter()
+    private var schedulerJob: Job? = null
+    private var sessionStartTime: Long = 0L
+    private var promptedCount: Int = 0
 
-    private val songId: String = checkNotNull(savedStateHandle["songId"])
+    private val initialSongId: String = checkNotNull(savedStateHandle["songId"])
+    private val setlistId: String? = savedStateHandle.get<String>("setlistId")?.takeIf { it.isNotBlank() }
+    private var setlistSongIds: List<String> = emptyList()
+    private var setlistIndex: Int = 0
 
     private val _uiState = MutableStateFlow<PerformUiState>(PerformUiState.Loading)
     val uiState: StateFlow<PerformUiState> = _uiState.asStateFlow()
 
     init {
-        loadSong()
+        viewModelScope.launch {
+            if (setlistId != null) {
+                val setlist = setlistRepository.getSetlistById(setlistId)
+                if (setlist != null && setlist.songIds.isNotEmpty()) {
+                    setlistSongIds = setlist.songIds
+                    setlistIndex = setlistSongIds.indexOf(initialSongId).coerceAtLeast(0)
+                }
+            }
+            loadSong(initialSongId)
+        }
+        observeHardwareKeys()
     }
 
-    private fun loadSong() {
+    fun setScreenActive(active: Boolean) {
+        keyEventBus.isPerformScreenActive = active
+    }
+
+    private fun observeHardwareKeys() {
         viewModelScope.launch {
-            val song = songRepository.getSongById(songId)
+            keyEventBus.actions.collect { action ->
+                val ready = _uiState.value as? PerformUiState.Ready ?: return@collect
+                when (action) {
+                    PerformKeyAction.NEXT_LINE -> {
+                        when (ready.state.status) {
+                            is PerformanceStatus.Ready -> start()
+                            is PerformanceStatus.Playing, is PerformanceStatus.Paused -> advanceManually()
+                            else -> Unit
+                        }
+                    }
+                    PerformKeyAction.PREVIOUS_LINE -> {
+                        when (ready.state.status) {
+                            is PerformanceStatus.Playing, is PerformanceStatus.Paused -> stepBack()
+                            else -> Unit
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun loadSong(targetSongId: String) {
+        viewModelScope.launch {
+            schedulerJob?.cancel()
+            countInPlayer.stop()
+            promptAudioCache.stop()
+            _uiState.value = PerformUiState.Loading
+
+            val song = songRepository.getSongById(targetSongId)
             if (song == null) {
-                Log.e(TAG, "[LOAD_ERROR] songId=$songId | error=not_found")
+                Log.e(TAG, "[LOAD_ERROR] songId=$targetSongId | error=not_found")
                 _uiState.value = PerformUiState.Error("Song not found")
                 return@launch
             }
 
-            // Initialize components
-            promptSpeaker.initialize()
-            promptSpeaker.setSpeechRate(settingsRepository.current().ttsSpeed)
-            val vocabResult = voskEngine.loadVocabulary(song.vocabulary)
-            positionTracker.loadSong(song)
+            val settings = settingsRepository.current()
+            syncedPrompter.loadSong(song, leadMs = settings.promptLeadMs.toLong())
+            val snapshot = syncedPrompter.snapshot()
 
-            // Log vocabulary load to diagnostics
-            diagnosticLogger.logVocabLoaded(song.vocabulary.size)
+            val setlistLabel = if (setlistSongIds.isNotEmpty()) {
+                "Song ${setlistIndex + 1} of ${setlistSongIds.size}"
+            } else null
+            val hasNext = setlistSongIds.isNotEmpty() && setlistIndex + 1 < setlistSongIds.size
 
             _uiState.value = PerformUiState.Ready(
-                state = PerformanceState.initial(song)
+                state = PerformanceState.initial(song).copy(
+                    mode = snapshot.mode,
+                    isPreparingAudio = true,
+                    captureVolumeKeys = keyEventBus.captureVolumeKeys,
+                    setlistPositionLabel = setlistLabel,
+                    hasNextSongInSetlist = hasNext
+                )
             )
 
-            Log.i(TAG, "[SONG_LOADED] " +
-                "song=\"${song.title}\" | " +
-                "artist=\"${song.artist}\" | " +
-                "lines=${song.lineCount} | " +
-                "vocabSize=${song.vocabulary.size} | " +
-                "vocabLoaded=${vocabResult.isSuccess}")
+            // Initialise TTS and pre-synthesise short cues in the background
+            val ttsSpeed = settings.ttsSpeed
+            promptSpeaker.initialize()
+            promptSpeaker.setSpeechRate(ttsSpeed)
+            promptAudioCache.prepare(song, ttsSpeed)
+
+            _uiState.update { ui ->
+                if (ui is PerformUiState.Ready) {
+                    ui.copy(state = ui.state.copy(isPreparingAudio = false))
+                } else ui
+            }
+
+            Log.i(
+                TAG,
+                "[SONG_LOADED] song=\"${song.title}\" | lines=${song.lineCount} | synced=${song.hasSyncedTimestamps}"
+            )
         }
     }
 
@@ -89,45 +157,27 @@ class PerformViewModel @Inject constructor(
         val currentState = (_uiState.value as? PerformUiState.Ready)?.state ?: return
         val song = currentState.song
 
-        // Reset counters
         sessionStartTime = System.currentTimeMillis()
         promptedCount = 0
-        skippedCount = 0
 
-        // Enter performance mode to prevent interruptions
-        val focusGranted = audioRouter.enterPerformanceMode(enableDndMode = true)
-        val usePhoneMic = audioRouter.usePhoneMic
-        val btConnected = audioRouter.isBluetoothConnected()
-        val audioSource = if (usePhoneMic) "PHONE_MIC+A2DP" else "BLUETOOTH_SCO"
+        audioRouter.enterPerformanceMode(enableDndMode = true)
+        audioRouter.startBluetoothForPrompts()
 
-        // Start diagnostic session
         diagnosticLogger.startSession(
             song = song,
-            usePhoneMic = usePhoneMic,
-            bluetoothConnected = btConnected
+            usePhoneMic = false,
+            bluetoothConnected = audioRouter.isBluetoothConnected()
         )
 
-        Log.i(TAG, "[SESSION_START] " +
-            "song=\"${song.title}\" | " +
-            "artist=\"${song.artist}\" | " +
-            "lines=${song.lineCount} | " +
-            "triggerPct=${song.triggerPercent} | " +
-            "promptWords=${song.promptWordCount} | " +
-            "audioSource=$audioSource | " +
-            "audioFocus=$focusGranted")
-
         viewModelScope.launch {
-            // Audio-based intro (speaks song name, key, time sig, count, first line)
             if (song.countInEnabled) {
                 val beatsPerBar = song.beatsPerBar
                 val totalBars = song.countInBars
-                val totalBeats = song.countInTotalBeats
 
-                // Initial state: bar 1, beat 1, barsRemaining = totalBars (countdown: 3 -> 2 -> 1)
-                _uiState.update { state ->
-                    if (state is PerformUiState.Ready) {
-                        state.copy(
-                            state = state.state.copy(
+                _uiState.update { ui ->
+                    if (ui is PerformUiState.Ready) {
+                        ui.copy(
+                            state = ui.state.copy(
                                 status = PerformanceStatus.CountIn(
                                     currentBar = 1,
                                     totalBars = totalBars,
@@ -137,23 +187,19 @@ class PerformViewModel @Inject constructor(
                                 )
                             )
                         )
-                    } else state
+                    } else ui
                 }
 
-                // Use new audio-based intro with full song context
                 countInPlayer.playCountIn(
                     song = song,
                     onBeat = { beat ->
-                        // Calculate which bar and beat within bar (1-indexed)
                         val currentBar = ((beat - 1) / beatsPerBar) + 1
                         val currentBeatInBar = ((beat - 1) % beatsPerBar) + 1
-                        // Bars remaining counts down: 3 -> 2 -> 1 -> 0 (on last beat of last bar)
                         val barsRemaining = totalBars - currentBar + 1
-
-                        _uiState.update { state ->
-                            if (state is PerformUiState.Ready) {
-                                state.copy(
-                                    state = state.state.copy(
+                        _uiState.update { ui ->
+                            if (ui is PerformUiState.Ready) {
+                                ui.copy(
+                                    state = ui.state.copy(
                                         status = PerformanceStatus.CountIn(
                                             currentBar = currentBar,
                                             totalBars = totalBars,
@@ -163,187 +209,290 @@ class PerformViewModel @Inject constructor(
                                         )
                                     )
                                 )
-                            } else state
+                            } else ui
                         }
                     },
-                    onComplete = {
-                        Log.d(TAG, "[COUNT_IN_DONE] starting_listening")
-                        startListening()
-                    }
+                    onComplete = { beginPrompting(skipFirstCue = true) }
                 )
             } else {
-                // No intro, start Bluetooth and listening immediately
-                audioRouter.startBluetoothForPrompts()
-                startListening()
+                beginPrompting(skipFirstCue = false)
             }
         }
     }
 
-    private fun startListening() {
-        Log.i(TAG, "[LISTENING_START]")
-        _uiState.update { state ->
-            if (state is PerformUiState.Ready) {
-                state.copy(
-                    state = state.state.copy(
-                        status = PerformanceStatus.Listening,
-                        startTime = System.currentTimeMillis()
-                    )
-                )
-            } else state
+    private fun beginPrompting(skipFirstCue: Boolean = false) {
+        val now = System.currentTimeMillis()
+        // If Count-In just spoke line 0, don't wait through the intro again
+        val firstEvent = syncedPrompter.start(now, respectIntro = !skipFirstCue)
+        syncUiFromPrompter(status = PerformanceStatus.Playing, startTime = now)
+
+        if (!skipFirstCue && firstEvent != null) {
+            handlePromptEvent(firstEvent)
         }
-
-        voskEngine.startListening(
-            onPartialResult = { text ->
-                handleRecognition(text, isPartial = true)
-            },
-            onFinalResult = { text ->
-                handleRecognition(text, isPartial = false)
-            },
-            onError = { error ->
-                Log.e(TAG, "[VOSK_ERROR] error=\"${error.message}\"")
-            }
-        )
-    }
-
-    private fun handleRecognition(text: String, isPartial: Boolean = false) {
-        val words = text.lowercase()
-            .split(Regex("\\s+"))
-            .filter { it.isNotEmpty() && it != "[unk]" }
-
-        if (words.isEmpty()) return
-
-        // Log Vosk recognition to diagnostics
-        diagnosticLogger.logVoskResult(text, words.size, isFinal = !isPartial)
-
-        val event = positionTracker.onWordsRecognized(words, isFinal = !isPartial)
-        val trackingState = positionTracker.getState()
-
-        // Update UI state (keep only last 15 words - UI displays 8, matching uses its own buffer)
-        _uiState.update { state ->
-            if (state is PerformUiState.Ready) {
-                val updatedWords = (state.state.recognizedWords + words).takeLast(15)
-                state.copy(
-                    state = state.state.copy(
-                        currentLineIndex = trackingState.currentLineIndex,
-                        recognizedWords = updatedWords
-                    )
-                )
-            } else state
-        }
-
-        // Handle prompt events
-        if (event != null) handlePromptEvent(event)
+        scheduleNextPrompt()
     }
 
     /**
-     * Manually advance one line. The performer taps to catch up when recognition
-     * has fallen behind (e.g. a line was missed). Forces the next line's prompt,
-     * bypassing the match/silence/cooldown gates.
+     * Tap screen or press Bluetooth trigger: immediately speak next line's cue,
+     * re-anchor the synced timer, and adapt tempo if nudged consistently.
      */
     fun advanceManually() {
         val ready = _uiState.value as? PerformUiState.Ready ?: return
-        if (ready.state.status !is PerformanceStatus.Listening) return
+        if (ready.state.status !is PerformanceStatus.Playing &&
+            ready.state.status !is PerformanceStatus.Paused
+        ) return
 
-        val event = positionTracker.advanceManually()
-        val trackingState = positionTracker.getState()
-        _uiState.update { state ->
-            if (state is PerformUiState.Ready) {
-                state.copy(state = state.state.copy(currentLineIndex = trackingState.currentLineIndex))
-            } else state
-        }
-        Log.i(TAG, "[MANUAL_ADVANCE] " +
-            "line=${trackingState.currentLineIndex} | " +
-            "lastPrompted=${trackingState.lastPromptedLine}")
-
-        if (event != null) handlePromptEvent(event)
+        schedulerJob?.cancel()
+        val now = System.currentTimeMillis()
+        val event = syncedPrompter.nudgeNext(now) { promptAudioCache.durationMs(it) }
+        syncUiFromPrompter(status = PerformanceStatus.Playing)
+        handlePromptEvent(event)
+        scheduleNextPrompt()
     }
 
-    /** Act on a prompt event from the position tracker (auto or manual). */
-    private fun handlePromptEvent(event: PromptEvent) {
-        when (event) {
-            is PromptEvent.SpeakPrompt -> {
-                promptedCount++
-                val elapsed = (System.currentTimeMillis() - sessionStartTime) / 1000.0
-                Log.i(TAG, "[PROMPT_FIRED] " +
-                    "line=${event.lineIndex} | " +
-                    "promptText=\"${event.promptText}\" | " +
-                    "elapsed=${"%.1f".format(elapsed)}s")
+    /**
+     * Step back one line (e.g. repeating a chorus) and re-speak its cue.
+     */
+    fun stepBack() {
+        val ready = _uiState.value as? PerformUiState.Ready ?: return
+        if (ready.state.status !is PerformanceStatus.Playing &&
+            ready.state.status !is PerformanceStatus.Paused
+        ) return
 
-                // Log prompt to diagnostics
-                diagnosticLogger.logPromptFired(
-                    lineIndex = event.lineIndex,
-                    promptText = event.promptText,
-                    wordCount = event.promptText.split(Regex("\\s+")).size
-                )
+        schedulerJob?.cancel()
+        val now = System.currentTimeMillis()
+        val event = syncedPrompter.stepBack(now) { promptAudioCache.durationMs(it) }
+        syncUiFromPrompter(status = PerformanceStatus.Playing)
+        if (event != null) handlePromptEvent(event)
+        scheduleNextPrompt()
+    }
 
-                // Brief pause before speaking to let user finish their phrase
-                viewModelScope.launch {
-                    kotlinx.coroutines.delay(150)
-                    promptSpeaker.speak(event.promptText)
+    fun togglePause() {
+        val ready = _uiState.value as? PerformUiState.Ready ?: return
+        val now = System.currentTimeMillis()
+        when (ready.state.status) {
+            is PerformanceStatus.Playing -> {
+                schedulerJob?.cancel()
+                syncedPrompter.pause(now)
+                syncUiFromPrompter(status = PerformanceStatus.Paused)
+            }
+            is PerformanceStatus.Paused -> {
+                syncedPrompter.resume(now)
+                syncUiFromPrompter(status = PerformanceStatus.Playing)
+                scheduleNextPrompt()
+            }
+            else -> Unit
+        }
+    }
+
+    fun toggleMode() {
+        val ready = _uiState.value as? PerformUiState.Ready ?: return
+        if (!ready.state.song.hasSyncedTimestamps) return
+
+        val nextMode = if (ready.state.mode == PrompterMode.AUTO) {
+            PrompterMode.MANUAL
+        } else {
+            PrompterMode.AUTO
+        }
+
+        schedulerJob?.cancel()
+        syncedPrompter.setMode(nextMode, System.currentTimeMillis()) {
+            promptAudioCache.durationMs(it)
+        }
+        syncUiFromPrompter()
+        if (ready.state.status is PerformanceStatus.Playing) {
+            scheduleNextPrompt()
+        }
+    }
+
+    fun toggleVolumeKeyCapture() {
+        val next = !keyEventBus.captureVolumeKeys
+        keyEventBus.captureVolumeKeys = next
+        _uiState.update { ui ->
+            if (ui is PerformUiState.Ready) {
+                ui.copy(state = ui.state.copy(captureVolumeKeys = next))
+            } else ui
+        }
+    }
+
+    /**
+     * Quick toggle between Full Line (0) and 4-word cues directly from PerformScreen.
+     */
+    fun togglePromptLength() {
+        val ready = _uiState.value as? PerformUiState.Ready ?: return
+        val currentSong = ready.state.song
+        val nextWordCount = if (currentSong.promptWordCount == 0) 4 else 0
+        val updatedSong = processLyricsUseCase.updatePromptWordCount(currentSong, nextWordCount)
+
+        viewModelScope.launch {
+            val settings = settingsRepository.current()
+            songRepository.saveSong(updatedSong)
+            syncedPrompter.loadSong(updatedSong, leadMs = settings.promptLeadMs.toLong())
+            _uiState.update { ui ->
+                if (ui is PerformUiState.Ready) {
+                    ui.copy(state = ui.state.copy(song = updatedSong, isPreparingAudio = true))
+                } else ui
+            }
+            promptAudioCache.prepare(updatedSong, settings.ttsSpeed)
+            _uiState.update { ui ->
+                if (ui is PerformUiState.Ready) {
+                    ui.copy(state = ui.state.copy(isPreparingAudio = false))
+                } else ui
+            }
+        }
+    }
+
+    private fun scheduleNextPrompt() {
+        schedulerJob?.cancel()
+        schedulerJob = viewModelScope.launch {
+            while (true) {
+                val scheduled = syncedPrompter.nextScheduledPrompt { promptAudioCache.durationMs(it) }
+                if (scheduled == null) {
+                    updateCountdown(seconds = null, bannerLabel = null)
+                    return@launch
                 }
-                _uiState.update { state ->
-                    if (state is PerformUiState.Ready) {
-                        state.copy(
-                            state = state.state.copy(
-                                lastPromptedLine = event.lineIndex
-                            )
-                        )
-                    } else state
+
+                val banner = when {
+                    scheduled.isIntro -> "Intro"
+                    scheduled.isInstrumentalBreak -> "Instrumental / Solo"
+                    else -> null
+                }
+
+                // Tick a live countdown while waiting (especially helpful during intros & guitar solos)
+                while (true) {
+                    val remainingMs = scheduled.fireTimeMs - System.currentTimeMillis()
+                    if (remainingMs <= 0L) break
+
+                    val remainingSec = ((remainingMs + 999L) / 1_000L).toInt()
+                    val activeBanner = if (banner != null && remainingSec >= 2) banner else null
+                    updateCountdown(
+                        seconds = if (remainingSec >= 2) remainingSec else null,
+                        bannerLabel = activeBanner
+                    )
+                    delay(minOf(remainingMs, 500L))
+                }
+
+                updateCountdown(seconds = null, bannerLabel = null)
+                val event = syncedPrompter.onScheduledPromptDue(scheduled.targetLineIndex)
+                syncUiFromPrompter()
+                if (event != null) {
+                    handlePromptEvent(event)
+                }
+                if (event is SyncedPromptEvent.SongFinished) {
+                    return@launch
                 }
             }
-            is PromptEvent.SongFinished -> {
+        }
+    }
+
+    private fun updateCountdown(seconds: Int?, bannerLabel: String?) {
+        _uiState.update { ui ->
+            if (ui is PerformUiState.Ready &&
+                (ui.state.nextCueCountdownSec != seconds || ui.state.breakBannerLabel != bannerLabel)
+            ) {
+                ui.copy(
+                    state = ui.state.copy(
+                        nextCueCountdownSec = seconds,
+                        breakBannerLabel = bannerLabel
+                    )
+                )
+            } else ui
+        }
+    }
+
+    private fun handlePromptEvent(event: SyncedPromptEvent) {
+        when (event) {
+            is SyncedPromptEvent.SpeakCue -> {
+                promptedCount++
+                promptAudioCache.playCue(event.targetLineIndex, event.cueText)
+                diagnosticLogger.logPromptFired(
+                    lineIndex = event.targetLineIndex,
+                    promptText = event.cueText,
+                    wordCount = event.cueText.split(Regex("\\s+")).size
+                )
+                _uiState.update { ui ->
+                    if (ui is PerformUiState.Ready) {
+                        ui.copy(
+                            state = ui.state.copy(
+                                lastPromptedLine = event.targetLineIndex
+                            )
+                        )
+                    } else ui
+                }
+            }
+            is SyncedPromptEvent.SongFinished -> {
                 Log.i(TAG, "[SONG_FINISHED] prompted=$promptedCount")
                 stop()
             }
-            is PromptEvent.LineCompleted -> { /* No TTS for this line */ }
+        }
+    }
+
+    private fun syncUiFromPrompter(
+        status: PerformanceStatus? = null,
+        startTime: Long? = null
+    ) {
+        val snap = syncedPrompter.snapshot()
+        _uiState.update { ui ->
+            if (ui is PerformUiState.Ready) {
+                ui.copy(
+                    state = ui.state.copy(
+                        status = status ?: ui.state.status,
+                        currentLineIndex = snap.currentLineIndex,
+                        mode = snap.mode,
+                        tempoScale = snap.tempoScale,
+                        startTime = startTime ?: ui.state.startTime
+                    )
+                )
+            } else ui
         }
     }
 
     fun stop() {
-        voskEngine.stopListening()
+        schedulerJob?.cancel()
+        schedulerJob = null
         countInPlayer.stop()
-        promptSpeaker.stop()
+        promptAudioCache.stop()
         audioRouter.exitPerformanceMode()
-
-        // End diagnostic session
         diagnosticLogger.endSession()
 
-        val duration = (System.currentTimeMillis() - sessionStartTime) / 1000.0
-        val currentState = (_uiState.value as? PerformUiState.Ready)?.state
-        val totalLines = currentState?.song?.lineCount ?: 0
-
-        Log.i(TAG, "[SESSION_END] " +
-            "duration=${"%.1f".format(duration)}s | " +
-            "linesTotal=$totalLines | " +
-            "linesPrompted=$promptedCount")
-
-        _uiState.update { state ->
-            if (state is PerformUiState.Ready) {
-                state.copy(
-                    state = state.state.copy(
-                        status = PerformanceStatus.Finished
-                    )
-                )
-            } else state
+        _uiState.update { ui ->
+            if (ui is PerformUiState.Ready) {
+                ui.copy(state = ui.state.copy(status = PerformanceStatus.Finished))
+            } else ui
         }
     }
 
+    fun nextSetlistSong() {
+        if (setlistIndex + 1 >= setlistSongIds.size) return
+        setlistIndex++
+        loadSong(setlistSongIds[setlistIndex])
+    }
+
     fun restart() {
-        positionTracker.reset()
-        _uiState.update { state ->
-            if (state is PerformUiState.Ready) {
-                state.copy(
-                    state = PerformanceState.initial(state.state.song)
+        schedulerJob?.cancel()
+        syncedPrompter.reset()
+        val snap = syncedPrompter.snapshot()
+        _uiState.update { ui ->
+            if (ui is PerformUiState.Ready) {
+                ui.copy(
+                    state = PerformanceState.initial(ui.state.song).copy(
+                        mode = snap.mode,
+                        isPreparingAudio = false,
+                        captureVolumeKeys = keyEventBus.captureVolumeKeys,
+                        setlistPositionLabel = ui.state.setlistPositionLabel,
+                        hasNextSongInSetlist = ui.state.hasNextSongInSetlist
+                    )
                 )
-            } else state
+            } else ui
         }
     }
 
     override fun onCleared() {
         super.onCleared()
-        voskEngine.stopListening()
+        keyEventBus.isPerformScreenActive = false
+        schedulerJob?.cancel()
         countInPlayer.stop()
-        promptSpeaker.stop()
+        promptAudioCache.stop()
         audioRouter.exitPerformanceMode()
     }
 }

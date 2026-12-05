@@ -63,8 +63,9 @@ class CountInPlayer @Inject constructor(
 
         // 2. Speak key (if set)
         song.displayKey?.let { key ->
-            Log.i(TAG, "Speaking key: $key")
-            promptSpeaker.speakAndWait("Key of $key")
+            val spokenKey = formatKeyForSpeech(key)
+            Log.i(TAG, "Speaking key: $key ($spokenKey)")
+            promptSpeaker.speakAndWait("Key of $spokenKey")
             delay(400)
         }
 
@@ -156,6 +157,20 @@ class CountInPlayer @Inject constructor(
             Log.i(TAG, "Count-in complete")
             onComplete()
         }
+    }
+
+    /**
+     * Format a musical key like "Dm", "F#m", or "Bb" into natural spoken English.
+     */
+    private fun formatKeyForSpeech(key: String): String {
+        val isMinor = key.endsWith("m")
+        val root = if (isMinor) key.dropLast(1) else key
+        val spokenRoot = when {
+            root.endsWith("#") -> "${root.dropLast(1)} sharp"
+            root.endsWith("b") && root.length == 2 -> "${root.dropLast(1)} flat"
+            else -> root
+        }
+        return if (isMinor) "$spokenRoot minor" else spokenRoot
     }
 
     /**

@@ -5,7 +5,7 @@ import javax.inject.Inject
 import javax.inject.Singleton
 
 /**
- * Service that orchestrates lyrics search across multiple sources.
+ * Service that orchestrates lyrics search across available sources.
  */
 @Singleton
 class LyricsSearchService @Inject constructor(
@@ -17,22 +17,27 @@ class LyricsSearchService @Inject constructor(
 
     /**
      * Search for lyrics across available sources.
+     * Results with synced timestamps are sorted ahead of plain-only matches.
      */
     suspend fun search(query: String): Result<List<LyricsSearchResult>> {
         return try {
-            // Try LRCLIB first (primary source)
             val results = lrcLibApi.search(query)
 
-            val mappedResults = results.map { result ->
-                LyricsSearchResult(
-                    source = LyricsSource.LRCLIB,
-                    id = result.id.toString(),
-                    title = result.trackName,
-                    artist = result.artistName,
-                    album = result.albumName,
-                    duration = result.duration?.toInt()
-                )
-            }
+            val mappedResults = results
+                .map { result ->
+                    LyricsSearchResult(
+                        source = LyricsSource.LRCLIB,
+                        id = result.id.toString(),
+                        title = result.trackName,
+                        artist = result.artistName,
+                        album = result.albumName,
+                        duration = result.duration?.toInt(),
+                        hasSyncedLyrics = !result.syncedLyrics.isNullOrBlank(),
+                        cachedSyncedLyrics = result.syncedLyrics,
+                        cachedPlainLyrics = result.plainLyrics
+                    )
+                }
+                .sortedByDescending { it.hasSyncedLyrics }
 
             Log.i(TAG, "Found ${mappedResults.size} results for: $query")
             Result.success(mappedResults)
@@ -44,33 +49,32 @@ class LyricsSearchService @Inject constructor(
 
     /**
      * Fetch full lyrics for a search result.
+     * Prefers synced LRC lyrics (preserving `[mm:ss.xx]` timestamps) over plain lyrics.
      */
     suspend fun fetchLyrics(result: LyricsSearchResult): Result<String> {
         return try {
             when (result.source) {
                 LyricsSource.LRCLIB -> {
-                    val lyrics = lrcLibApi.getLyrics(
-                        artist = result.artist,
-                        track = result.title
-                    )
+                    // Use lyrics already returned by /api/search if present, else fetch via /api/get
+                    val prefetched = result.cachedSyncedLyrics?.takeIf { it.isNotBlank() }
+                        ?: result.cachedPlainLyrics?.takeIf { it.isNotBlank() }
 
-                    // Prefer plain lyrics over synced (we don't use timing info)
-                    val lyricsText = lyrics.plainLyrics ?: lyrics.syncedLyrics
+                    val lyricsText = prefetched ?: run {
+                        val lyrics = lrcLibApi.getLyrics(
+                            artist = result.artist,
+                            track = result.title
+                        )
+                        lyrics.syncedLyrics?.takeIf { it.isNotBlank() }
+                            ?: lyrics.plainLyrics
+                    }
 
                     if (lyricsText.isNullOrBlank()) {
                         Result.failure(Exception("No lyrics found"))
                     } else {
-                        // Clean synced lyrics if needed (remove timestamps)
-                        val cleanedLyrics = if (lyricsText.contains("[")) {
-                            cleanSyncedLyrics(lyricsText)
-                        } else {
-                            lyricsText
-                        }
-                        Result.success(cleanedLyrics)
+                        Result.success(lyricsText)
                     }
                 }
                 LyricsSource.GENIUS -> {
-                    // Genius doesn't provide lyrics directly - would need scraping
                     Result.failure(Exception("Genius lyrics not implemented"))
                 }
                 LyricsSource.MANUAL -> {
@@ -82,21 +86,6 @@ class LyricsSearchService @Inject constructor(
             Result.failure(e)
         }
     }
-
-    /**
-     * Clean synced/LRC format lyrics by removing timestamps.
-     */
-    private fun cleanSyncedLyrics(syncedLyrics: String): String {
-        // LRC format: [00:12.34]Lyrics text here
-        return syncedLyrics
-            .lines()
-            .map { line ->
-                // Remove timestamp patterns like [00:12.34] or [00:12]
-                line.replace(Regex("\\[\\d{2}:\\d{2}(\\.\\d{2})?]"), "").trim()
-            }
-            .filter { it.isNotEmpty() }
-            .joinToString("\n")
-    }
 }
 
 data class LyricsSearchResult(
@@ -106,7 +95,10 @@ data class LyricsSearchResult(
     val artist: String,
     val album: String? = null,
     val duration: Int? = null,
-    val previewText: String? = null
+    val previewText: String? = null,
+    val hasSyncedLyrics: Boolean = false,
+    val cachedSyncedLyrics: String? = null,
+    val cachedPlainLyrics: String? = null
 )
 
 enum class LyricsSource {

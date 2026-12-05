@@ -1,6 +1,7 @@
 package com.lyricprompter.audio.tts
 
 import android.content.Context
+import android.os.Bundle
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.util.Log
@@ -9,14 +10,16 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.suspendCancellableCoroutine
+import java.io.File
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlin.coroutines.resume
 
 /**
- * Text-to-speech wrapper for speaking lyric prompts.
+ * Text-to-speech wrapper for speaking and pre-synthesising lyric prompts.
  */
 @Singleton
 class PromptSpeaker @Inject constructor(
@@ -31,6 +34,8 @@ class PromptSpeaker @Inject constructor(
     private val _isSpeaking = MutableStateFlow(false)
     val isSpeaking: StateFlow<Boolean> = _isSpeaking.asStateFlow()
 
+    private val completionCallbacks = ConcurrentHashMap<String, (Boolean) -> Unit>()
+
     private var speechRate = 1.0f
     private var pitch = 1.0f
 
@@ -39,39 +44,39 @@ class PromptSpeaker @Inject constructor(
     }
 
     /**
-     * Initialize the TTS engine.
+     * Initialize the TTS engine (idempotent).
      */
-    suspend fun initialize(): Result<Unit> = suspendCancellableCoroutine { continuation ->
-        tts = TextToSpeech(context) { status ->
-            if (status == TextToSpeech.SUCCESS) {
-                val result = tts?.setLanguage(Locale.US)
-                if (result == TextToSpeech.LANG_MISSING_DATA ||
-                    result == TextToSpeech.LANG_NOT_SUPPORTED
-                ) {
-                    Log.e(TAG, "TTS language not supported")
-                    _isReady.value = false
-                    if (continuation.isActive) {
-                        continuation.resume(Result.failure(Exception("TTS language not supported")))
+    suspend fun initialize(): Result<Unit> {
+        if (_isReady.value && tts != null) return Result.success(Unit)
+
+        return suspendCancellableCoroutine { continuation ->
+            tts = TextToSpeech(context) { status ->
+                if (status == TextToSpeech.SUCCESS) {
+                    val result = tts?.setLanguage(Locale.US)
+                    if (result == TextToSpeech.LANG_MISSING_DATA ||
+                        result == TextToSpeech.LANG_NOT_SUPPORTED
+                    ) {
+                        Log.e(TAG, "TTS language not supported")
+                        _isReady.value = false
+                        if (continuation.isActive) {
+                            continuation.resume(Result.failure(Exception("TTS language not supported")))
+                        }
+                    } else {
+                        setupUtteranceListener()
+                        _isReady.value = true
+                        Log.i(TAG, "TTS initialized successfully")
+                        if (continuation.isActive) {
+                            continuation.resume(Result.success(Unit))
+                        }
                     }
                 } else {
-                    setupUtteranceListener()
-                    _isReady.value = true
-                    Log.i(TAG, "TTS initialized successfully")
+                    Log.e(TAG, "TTS initialization failed with status: $status")
+                    _isReady.value = false
                     if (continuation.isActive) {
-                        continuation.resume(Result.success(Unit))
+                        continuation.resume(Result.failure(Exception("TTS initialization failed")))
                     }
                 }
-            } else {
-                Log.e(TAG, "TTS initialization failed with status: $status")
-                _isReady.value = false
-                if (continuation.isActive) {
-                    continuation.resume(Result.failure(Exception("TTS initialization failed")))
-                }
             }
-        }
-
-        continuation.invokeOnCancellation {
-            // Cleanup if cancelled
         }
     }
 
@@ -83,26 +88,57 @@ class PromptSpeaker @Inject constructor(
 
             override fun onDone(utteranceId: String?) {
                 _isSpeaking.value = false
+                utteranceId?.let { completionCallbacks.remove(it)?.invoke(true) }
             }
 
             @Deprecated("Deprecated in API")
             override fun onError(utteranceId: String?) {
                 _isSpeaking.value = false
                 Log.e(TAG, "TTS error for utterance: $utteranceId")
+                utteranceId?.let { completionCallbacks.remove(it)?.invoke(false) }
             }
 
             override fun onError(utteranceId: String?, errorCode: Int) {
                 _isSpeaking.value = false
                 Log.e(TAG, "TTS error $errorCode for utterance: $utteranceId")
+                utteranceId?.let { completionCallbacks.remove(it)?.invoke(false) }
             }
         })
     }
 
     /**
-     * Speak the given text immediately.
-     *
-     * @param text The text to speak
-     * @param onComplete Optional callback when speech completes
+     * Synthesise text to a WAV file on disk for instant playback via [PromptAudioCache].
+     */
+    suspend fun synthesizeToFile(text: String, outFile: File): Boolean {
+        if (!_isReady.value || text.isBlank()) return false
+        val engine = tts ?: return false
+
+        engine.setSpeechRate(speechRate)
+        engine.setPitch(pitch)
+
+        val utteranceId = "synth_${UUID.randomUUID()}"
+        return suspendCancellableCoroutine { continuation ->
+            completionCallbacks[utteranceId] = { success ->
+                if (continuation.isActive) {
+                    continuation.resume(success && outFile.exists() && outFile.length() > 44)
+                }
+            }
+            continuation.invokeOnCancellation {
+                completionCallbacks.remove(utteranceId)
+            }
+
+            val result = engine.synthesizeToFile(text, Bundle(), outFile, utteranceId)
+            if (result != TextToSpeech.SUCCESS) {
+                completionCallbacks.remove(utteranceId)
+                if (continuation.isActive) {
+                    continuation.resume(false)
+                }
+            }
+        }
+    }
+
+    /**
+     * Speak the given text immediately (live fallback / count-in).
      */
     fun speak(text: String, onComplete: (() -> Unit)? = null) {
         if (!_isReady.value) {
@@ -117,55 +153,26 @@ class PromptSpeaker @Inject constructor(
         }
 
         val utteranceId = UUID.randomUUID().toString()
-
-        // Set up completion listener if provided
         if (onComplete != null) {
-            tts?.setOnUtteranceProgressListener(
-                object : UtteranceProgressListener() {
-                    override fun onStart(id: String?) {
-                        _isSpeaking.value = true
-                    }
-
-                    override fun onDone(id: String?) {
-                        _isSpeaking.value = false
-                        if (id == utteranceId) {
-                            onComplete()
-                        }
-                    }
-
-                    @Deprecated("Deprecated in API")
-                    override fun onError(id: String?) {
-                        _isSpeaking.value = false
-                        if (id == utteranceId) {
-                            onComplete()
-                        }
-                    }
-                }
-            )
+            completionCallbacks[utteranceId] = { onComplete() }
         }
 
-        // Apply current settings
         tts?.setSpeechRate(speechRate)
         tts?.setPitch(pitch)
 
-        // Let TTS use its default audio routing - don't set AudioAttributes
-        // This allows the system to route TTS to the default audio output device
-        // (which should be Bluetooth when connected)
-
-        // Speak with QUEUE_FLUSH to interrupt any current speech
-        // Pass null for params to use default routing
         val speakResult = tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
+        if (speakResult != TextToSpeech.SUCCESS) {
+            completionCallbacks.remove(utteranceId)
+            onComplete?.invoke()
+        }
+
         val resultStr = when (speakResult) {
             TextToSpeech.SUCCESS -> "SUCCESS"
             TextToSpeech.ERROR -> "ERROR"
             else -> "UNKNOWN($speakResult)"
         }
 
-        Log.i(TAG, "[PROMPT_SPOKEN] " +
-            "text=\"$text\" | " +
-            "result=$resultStr | " +
-            "ttsReady=${_isReady.value} | " +
-            "rate=$speechRate")
+        Log.i(TAG, "[PROMPT_SPOKEN] text=\"$text\" | result=$resultStr | rate=$speechRate")
     }
 
     /**
@@ -177,52 +184,33 @@ class PromptSpeaker @Inject constructor(
                 continuation.resume(Unit)
             }
         }
-
         continuation.invokeOnCancellation {
             stop()
         }
     }
 
-    /**
-     * Stop any current speech.
-     */
     fun stop() {
         tts?.stop()
         _isSpeaking.value = false
     }
 
-    /**
-     * Configure speech rate.
-     *
-     * @param rate Speech rate (0.5 = half speed, 1.0 = normal, 2.0 = double)
-     */
     fun setSpeechRate(rate: Float) {
         speechRate = rate.coerceIn(0.5f, 2.0f)
         tts?.setSpeechRate(speechRate)
     }
 
-    /**
-     * Configure pitch.
-     *
-     * @param pitchValue Pitch (0.5 = low, 1.0 = normal, 2.0 = high)
-     */
     fun setPitch(pitchValue: Float) {
         pitch = pitchValue.coerceIn(0.5f, 2.0f)
         tts?.setPitch(pitch)
     }
 
-    /**
-     * Get available TTS voices.
-     */
     fun getAvailableVoices(): List<String> {
         return tts?.voices?.map { it.name } ?: emptyList()
     }
 
-    /**
-     * Release TTS resources.
-     */
     fun release() {
         stop()
+        completionCallbacks.clear()
         tts?.shutdown()
         tts = null
         _isReady.value = false

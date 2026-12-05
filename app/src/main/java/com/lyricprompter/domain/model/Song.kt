@@ -54,14 +54,25 @@ data class Song(
     val displayKey: String?
         get() = performKey ?: originalKey
 
+    /**
+     * True when at least two lines carry synced LRC timestamps (enables Auto-paced mode).
+     */
+    val hasSyncedTimestamps: Boolean
+        get() = lines.count { it.startTimeMs != null } >= 2
+
     companion object {
         /**
          * Musical keys for dropdown selection.
          */
-        val KEYS = listOf(
-            "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
-            "Cm", "C#m", "Dm", "D#m", "Em", "Fm", "F#m", "Gm", "G#m", "Am", "A#m", "Bm"
+        val MAJOR_KEYS = listOf(
+            "C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B"
         )
+
+        val MINOR_KEYS = listOf(
+            "Cm", "C#m", "Dm", "Ebm", "Em", "Fm", "F#m", "Gm", "Abm", "Am", "Bbm", "Bm"
+        )
+
+        val KEYS = MAJOR_KEYS + MINOR_KEYS
 
         /**
          * Time signatures for dropdown selection.

@@ -6,18 +6,30 @@ import java.util.UUID
 import javax.inject.Inject
 
 /**
- * Use case for processing raw lyrics text into a structured Song.
- * Handles text cleaning, line splitting, word extraction, and vocabulary building.
+ * Use case for processing raw lyrics text (plain or LRC synced) into a structured Song.
+ * Handles LRC timestamp extraction, text cleaning, line splitting, word extraction,
+ * and next-line prompt generation.
  */
 class ProcessLyricsUseCase @Inject constructor() {
+
+    private data class ParsedLine(
+        val text: String,
+        val startTimeMs: Long?
+    )
+
+    // Matches leading LRC timestamps like [00:12.34], [01:02.345], [00:12]
+    private val lrcTimestampRegex = Regex("^\\[(\\d{1,2}):(\\d{2})(?:\\.(\\d{1,3}))?]\\s*")
+
+    // Matches // or //N at end of line (where N is 1-16)
+    private val promptMarkerRegex = Regex("//([0-9]{1,2})?\\s*$")
 
     /**
      * Process raw lyrics text and create a Song with the given metadata.
      *
-     * @param rawLyrics The raw lyrics text
+     * @param rawLyrics The raw lyrics text (plain or LRC with `[mm:ss.xx]` timestamps)
      * @param title The song title
      * @param artist The artist name
-     * @param promptWordCount Number of words to include in prompts (0 = full line, default)
+     * @param promptWordCount Number of words to include in prompts (0 = full line)
      * @return A new Song with processed lyrics
      */
     fun process(
@@ -26,25 +38,17 @@ class ProcessLyricsUseCase @Inject constructor() {
         artist: String,
         promptWordCount: Int = 0
     ): Song {
-        // 1. Clean up text
-        val cleaned = cleanLyrics(rawLyrics)
+        val parsedLines = parseLines(rawLyrics)
 
-        // 2. Split into lines (keep original with markers for detecting)
-        val rawLineTexts = splitIntoLines(cleaned)
+        val anyHasMarker = parsedLines.any { hasPromptMarker(it.text) }
 
-        // 3. Build LyricLine objects with prompts for the NEXT line
-        // If ANY line has "//" marker, use marker-based prompting (only prompt when marker present)
-        // If NO lines have markers, default to prompting every line (backward compatible)
-        val anyHasMarker = rawLineTexts.any { hasPromptMarker(it) }
-
-        val lyricLines = rawLineTexts.mapIndexed { index, rawText ->
+        val lyricLines = parsedLines.mapIndexed { index, parsed ->
+            val rawText = parsed.text
             val hasMarker = hasPromptMarker(rawText)
             val cooldownBeats = if (hasMarker) extractCooldownBeats(rawText) else null
-            // Keep //N in the text so it's visible in the editor
-            // But strip it for word extraction and prompt generation
-            val textForDisplay = rawText  // Keep //N for visibility
-            val textForMatching = stripPromptMarker(rawText)  // Strip for word matching
-            val nextRawText = rawLineTexts.getOrNull(index + 1)
+            val textForDisplay = rawText
+            val textForMatching = stripPromptMarker(rawText)
+            val nextRawText = parsedLines.getOrNull(index + 1)?.text
             val nextText = nextRawText?.let { stripPromptMarker(it) }
 
             LyricLine(
@@ -52,19 +56,16 @@ class ProcessLyricsUseCase @Inject constructor() {
                 text = textForDisplay,
                 words = extractWords(textForMatching),
                 promptText = generatePrompt(nextText, promptWordCount),
-                // If no markers in song, default to prompting every line
-                // If markers exist, only prompt lines with markers
                 hasPromptMarker = if (anyHasMarker) hasMarker else true,
-                cooldownBeats = cooldownBeats
+                cooldownBeats = cooldownBeats,
+                startTimeMs = parsed.startTimeMs
             )
         }
 
-        // 4. Extract vocabulary (all unique words)
         val vocabulary = lyricLines
             .flatMap { it.words }
             .toSet()
 
-        // 5. Build Song with defaults
         return Song(
             id = UUID.randomUUID().toString(),
             title = title.trim(),
@@ -77,6 +78,8 @@ class ProcessLyricsUseCase @Inject constructor() {
 
     /**
      * Reprocess an existing song's lyrics (e.g., after editing).
+     * Preserves existing synced LRC timestamps when the edited text does not
+     * contain inline `[mm:ss.xx]` tags (e.g. adding commas or fixing typos).
      */
     fun reprocess(song: Song, newLyrics: String): Song {
         val processed = process(
@@ -86,19 +89,48 @@ class ProcessLyricsUseCase @Inject constructor() {
             promptWordCount = song.promptWordCount
         )
 
+        val mergedLines = if (!processed.hasSyncedTimestamps && song.hasSyncedTimestamps) {
+            preserveTimestamps(oldLines = song.lines, newLines = processed.lines)
+        } else {
+            processed.lines
+        }
+
         return song.copy(
-            lines = processed.lines,
+            lines = mergedLines,
             vocabulary = processed.vocabulary,
             updatedAt = System.currentTimeMillis()
         )
+    }
+
+    private fun preserveTimestamps(
+        oldLines: List<LyricLine>,
+        newLines: List<LyricLine>
+    ): List<LyricLine> {
+        if (oldLines.isEmpty() || newLines.isEmpty()) return newLines
+
+        // Same line count (e.g. punctuation/typo edits): preserve 1:1
+        if (oldLines.size == newLines.size) {
+            return newLines.mapIndexed { i, line ->
+                line.copy(startTimeMs = oldLines[i].startTimeMs)
+            }
+        }
+
+        // Line count changed (e.g. split a line into two): scale/interpolate across old span
+        val firstTs = oldLines.firstNotNullOfOrNull { it.startTimeMs } ?: return newLines
+        val lastTs = oldLines.lastOrNull { it.startTimeMs != null }?.startTimeMs ?: return newLines
+        val span = (lastTs - firstTs).coerceAtLeast(0L)
+        val denom = (newLines.size - 1).coerceAtLeast(1)
+
+        return newLines.mapIndexed { i, line ->
+            val interpolated = firstTs + (span * i) / denom
+            line.copy(startTimeMs = interpolated)
+        }
     }
 
     /**
      * Update prompt word count for a song (regenerates prompts).
      */
     fun updatePromptWordCount(song: Song, promptWordCount: Int): Song {
-        // Strip the //N prompt marker from display text before generating prompts,
-        // otherwise the marker leaks into the spoken prompt (e.g. "...fantasy //2").
         val lineTexts = song.lines.map { stripPromptMarker(it.text) }
 
         val updatedLines = song.lines.mapIndexed { index, line ->
@@ -116,97 +148,91 @@ class ProcessLyricsUseCase @Inject constructor() {
     }
 
     /**
-     * Clean up raw lyrics text.
+     * Split raw lyrics into lines, extracting any leading LRC `[mm:ss.xx]` timestamp
+     * before stripping section headers and annotations.
      */
-    private fun cleanLyrics(raw: String): String {
+    private fun parseLines(raw: String): List<ParsedLine> {
         return raw
-            // Remove section markers like [Verse 1], [Chorus], [Bridge], etc.
-            .replace(Regex("\\[.*?]"), "")
-            // Remove parenthetical annotations like (x2), (repeat), etc.
-            .replace(Regex("\\(x\\d+\\)"), "")
-            .replace(Regex("\\(repeat\\)", RegexOption.IGNORE_CASE), "")
-            // Normalize line endings
             .replace("\r\n", "\n")
             .replace("\r", "\n")
-            // Remove multiple blank lines (keep single blank lines for verse breaks)
-            .replace(Regex("\n{3,}"), "\n\n")
+            .split("\n")
+            .mapNotNull { rawLine ->
+                val trimmed = rawLine.trim()
+                if (trimmed.isEmpty()) return@mapNotNull null
+
+                var startTimeMs: Long? = null
+                var remainder = trimmed
+
+                // Extract leading LRC timestamp if present
+                val tsMatch = lrcTimestampRegex.find(remainder)
+                if (tsMatch != null) {
+                    val minutes = tsMatch.groupValues[1].toLongOrNull() ?: 0L
+                    val seconds = tsMatch.groupValues[2].toLongOrNull() ?: 0L
+                    val fracStr = tsMatch.groupValues[3]
+                    val millis = when (fracStr.length) {
+                        0 -> 0L
+                        1 -> (fracStr.toLongOrNull() ?: 0L) * 100L
+                        2 -> (fracStr.toLongOrNull() ?: 0L) * 10L
+                        else -> fracStr.take(3).toLongOrNull() ?: 0L
+                    }
+                    startTimeMs = (minutes * 60_000L) + (seconds * 1_000L) + millis
+                    remainder = remainder.substring(tsMatch.range.last + 1).trim()
+                }
+
+                // Strip section markers ([Verse 1], [Chorus]) and repeat annotations
+                val cleaned = cleanLine(remainder)
+                if (cleaned.isEmpty()) return@mapNotNull null
+
+                ParsedLine(text = cleaned, startTimeMs = startTimeMs)
+            }
+    }
+
+    private fun cleanLine(line: String): String {
+        return line
+            .replace(Regex("\\[.*?]"), "")
+            .replace(Regex("\\(x\\d+\\)"), "")
+            .replace(Regex("\\(repeat\\)", RegexOption.IGNORE_CASE), "")
             .trim()
     }
 
-    /**
-     * Split lyrics text into individual lines.
-     */
-    private fun splitIntoLines(text: String): List<String> {
-        return text
-            .split("\n")
-            .map { it.trim() }
-            .filter { it.isNotEmpty() }
-    }
-
-    // Regex to match // or //N at end of line (where N is 1-16)
-    private val promptMarkerRegex = Regex("//([0-9]{1,2})?\\s*$")
-
-    /**
-     * Check if a line has the "//" or "//N" prompt marker at the end.
-     */
     private fun hasPromptMarker(line: String): Boolean {
         return promptMarkerRegex.containsMatchIn(line.trimEnd())
     }
 
-    /**
-     * Extract the cooldown beats from a "//N" marker.
-     * Returns null if just "//" (use default), or the number N if "//N" (1-16).
-     */
     private fun extractCooldownBeats(line: String): Int? {
         val match = promptMarkerRegex.find(line.trimEnd())
         val beatsStr = match?.groupValues?.getOrNull(1)
         return if (beatsStr.isNullOrEmpty()) {
-            null  // Just "//" - use default
+            null
         } else {
             beatsStr.toIntOrNull()?.coerceIn(1, 16)
         }
     }
 
-    /**
-     * Strip the "//" or "//N" prompt marker from the end of a line.
-     */
     private fun stripPromptMarker(line: String): String {
         return line.trimEnd().replace(promptMarkerRegex, "").trimEnd()
     }
 
-    /**
-     * Extract normalized words from a line for matching.
-     */
     private fun extractWords(line: String): List<String> {
         return line
             .lowercase()
-            // Keep apostrophes for contractions (don't, I'm, etc.)
             .replace(Regex("[^a-z0-9'\\s]"), "")
-            // Split on whitespace
             .split(Regex("\\s+"))
-            // Remove empty strings and standalone apostrophes
             .filter { it.isNotEmpty() && it != "'" }
     }
 
-    /**
-     * Generate prompt text from the next line.
-     * If wordCount is 0 or negative, use the full line.
-     */
     private fun generatePrompt(nextLine: String?, wordCount: Int): String {
         if (nextLine.isNullOrBlank()) return ""
 
-        // If wordCount is 0 or less, use the full line
         if (wordCount <= 0) {
             return nextLine.trim()
         }
 
-        // Split preserving original capitalization for TTS
         val words = nextLine
             .trim()
             .split(Regex("\\s+"))
             .filter { it.isNotEmpty() }
 
-        // If wordCount is >= line length, just return full line
         if (wordCount >= words.size) {
             return nextLine.trim()
         }

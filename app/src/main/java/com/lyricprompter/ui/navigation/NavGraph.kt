@@ -28,16 +28,19 @@ object Routes {
     const val SONG_DETAIL = "song/{songId}"
     const val SONG_EDITOR = "song/{songId}/edit"
     const val SONG_EDITOR_NEW = "song/new/edit"
-    const val ADD_SONG = "add"
-    const val PERFORM = "perform/{songId}"
+    const val ADD_SONG = "add?query={query}"
+    const val PERFORM = "perform/{songId}?setlistId={setlistId}"
     const val SETLIST_LIST = "setlists"
     const val SETLIST_DETAIL = "setlist/{setlistId}"
     const val SETTINGS = "settings"
     const val SESSION_LOGS = "logs"
 
+    fun addSong(query: String = "") =
+        if (query.isBlank()) "add" else "add?query=${android.net.Uri.encode(query.trim())}"
     fun songDetail(songId: String) = "song/$songId"
     fun songEditor(songId: String) = "song/$songId/edit"
-    fun perform(songId: String) = "perform/$songId"
+    fun perform(songId: String, setlistId: String? = null) =
+        if (setlistId.isNullOrBlank()) "perform/$songId" else "perform/$songId?setlistId=$setlistId"
     fun setlistDetail(setlistId: String) = "setlist/$setlistId"
 }
 
@@ -64,7 +67,10 @@ fun LyricPrompterNavHost(
                     navController.navigate(Routes.songDetail(songId))
                 },
                 onAddSongClick = {
-                    navController.navigate(Routes.ADD_SONG)
+                    navController.navigate(Routes.addSong())
+                },
+                onSearchOnline = { query ->
+                    navController.navigate(Routes.addSong(query))
                 },
                 onSetlistsClick = {
                     navController.navigate(Routes.SETLIST_LIST)
@@ -117,8 +123,18 @@ fun LyricPrompterNavHost(
         }
 
         // Add Song Screen
-        composable(Routes.ADD_SONG) {
+        composable(
+            route = Routes.ADD_SONG,
+            arguments = listOf(
+                navArgument("query") {
+                    type = NavType.StringType
+                    defaultValue = ""
+                }
+            )
+        ) { backStackEntry ->
+            val initialQuery = backStackEntry.arguments?.getString("query").orEmpty()
             AddSongScreen(
+                initialQuery = initialQuery,
                 onBackClick = { navController.popBackStack() },
                 onSongAdded = { songId ->
                     navController.popBackStack()
@@ -135,7 +151,11 @@ fun LyricPrompterNavHost(
         composable(
             route = Routes.PERFORM,
             arguments = listOf(
-                navArgument("songId") { type = NavType.StringType }
+                navArgument("songId") { type = NavType.StringType },
+                navArgument("setlistId") {
+                    type = NavType.StringType
+                    defaultValue = ""
+                }
             )
         ) { backStackEntry ->
             val songId = backStackEntry.arguments?.getString("songId") ?: return@composable
@@ -167,7 +187,9 @@ fun LyricPrompterNavHost(
             SetlistDetailScreen(
                 setlistId = setlistId,
                 onBackClick = { navController.popBackStack() },
-                onStartSetlist = { /* Start setlist performance */ },
+                onStartSetlist = { firstSongId ->
+                    navController.navigate(Routes.perform(firstSongId, setlistId))
+                },
                 onSongClick = { songId ->
                     navController.navigate(Routes.songDetail(songId))
                 }

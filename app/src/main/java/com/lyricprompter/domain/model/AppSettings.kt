@@ -12,9 +12,10 @@ package com.lyricprompter.domain.model
  */
 data class AppSettings(
     val defaultTriggerPercent: Int = 70,
-    val defaultPromptWords: Int = 0, // 0 = full line (matches Song default)
-    val defaultCountInEnabled: Boolean = true,
+    val defaultPromptWords: Int = 4, // Opening 4 words cue (0 = full line)
+    val defaultCountInEnabled: Boolean = false,
     val defaultCooldownBeats: Int = 2,
+    val promptLeadMs: Int = 1_000,   // How early before each line the cue finishes (300..2500 ms)
     val ttsSpeed: Float = 1.0f,
     val keepScreenOn: Boolean = true
 ) {

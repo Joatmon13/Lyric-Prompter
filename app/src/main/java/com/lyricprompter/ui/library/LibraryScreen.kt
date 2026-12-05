@@ -20,6 +20,7 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.List
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -54,6 +55,7 @@ fun LibraryScreen(
     viewModel: LibraryViewModel = hiltViewModel(),
     onSongClick: (String) -> Unit,
     onAddSongClick: () -> Unit,
+    onSearchOnline: (String) -> Unit,
     onSetlistsClick: () -> Unit,
     onSettingsClick: () -> Unit
 ) {
@@ -100,7 +102,12 @@ fun LibraryScreen(
             SearchBar(
                 query = searchQuery,
                 onQueryChange = viewModel::updateSearchQuery,
-                onSearch = { isSearchActive = false },
+                onSearch = {
+                    isSearchActive = false
+                    if (songs.isEmpty() && searchQuery.isNotBlank()) {
+                        onSearchOnline(searchQuery.trim())
+                    }
+                },
                 active = isSearchActive,
                 onActiveChange = { isSearchActive = it },
                 placeholder = { Text(stringResource(R.string.library_search_hint)) },
@@ -109,7 +116,44 @@ fun LibraryScreen(
                     .fillMaxWidth()
                     .padding(horizontal = 16.dp, vertical = 8.dp)
             ) {
-                // Search suggestions could go here
+                if (searchQuery.isNotBlank()) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(16.dp)
+                    ) {
+                        Button(
+                            onClick = {
+                                isSearchActive = false
+                                onSearchOnline(searchQuery.trim())
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Icon(Icons.Default.Search, contentDescription = null)
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("Search online for \"${searchQuery.trim()}\"")
+                        }
+
+                        if (songs.isNotEmpty()) {
+                            Spacer(modifier = Modifier.height(12.dp))
+                            Text(
+                                text = "In your library",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Spacer(modifier = Modifier.height(4.dp))
+                            songs.forEach { song ->
+                                SongListItem(
+                                    song = song,
+                                    onClick = {
+                                        isSearchActive = false
+                                        onSongClick(song.id)
+                                    }
+                                )
+                            }
+                        }
+                    }
+                }
             }
 
             if (songs.isEmpty() && searchQuery.isBlank()) {
@@ -118,6 +162,27 @@ fun LibraryScreen(
                     modifier = Modifier.fillMaxSize(),
                     onAddClick = onAddSongClick
                 )
+            } else if (songs.isEmpty() && searchQuery.isNotBlank()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(24.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text(
+                            text = "Not in your library yet",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Spacer(modifier = Modifier.height(16.dp))
+                        Button(onClick = { onSearchOnline(searchQuery.trim()) }) {
+                            Icon(Icons.Default.Search, contentDescription = null)
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("Search online for \"${searchQuery.trim()}\"")
+                        }
+                    }
+                }
             } else {
                 LazyColumn(
                     modifier = Modifier.fillMaxSize(),

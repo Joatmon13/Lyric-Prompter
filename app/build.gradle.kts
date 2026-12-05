@@ -101,9 +101,6 @@ dependencies {
     implementation(libs.room.ktx)
     ksp(libs.room.compiler)
 
-    // Vosk
-    implementation(libs.vosk.android)
-
     // Networking
     implementation(libs.retrofit)
     implementation(libs.retrofit.converter.gson)

@@ -35,6 +35,7 @@ class SettingsRepository @Inject constructor(
         val PROMPT_WORDS = intPreferencesKey("default_prompt_words")
         val COUNT_IN_ENABLED = booleanPreferencesKey("default_count_in_enabled")
         val COOLDOWN_BEATS = intPreferencesKey("default_cooldown_beats")
+        val PROMPT_LEAD_MS = intPreferencesKey("prompt_lead_ms")
         val TTS_SPEED = floatPreferencesKey("tts_speed")
         val KEEP_SCREEN_ON = booleanPreferencesKey("keep_screen_on")
     }
@@ -46,6 +47,7 @@ class SettingsRepository @Inject constructor(
             defaultPromptWords = prefs[Keys.PROMPT_WORDS] ?: d.defaultPromptWords,
             defaultCountInEnabled = prefs[Keys.COUNT_IN_ENABLED] ?: d.defaultCountInEnabled,
             defaultCooldownBeats = prefs[Keys.COOLDOWN_BEATS] ?: d.defaultCooldownBeats,
+            promptLeadMs = prefs[Keys.PROMPT_LEAD_MS] ?: d.promptLeadMs,
             ttsSpeed = prefs[Keys.TTS_SPEED] ?: d.ttsSpeed,
             keepScreenOn = prefs[Keys.KEEP_SCREEN_ON] ?: d.keepScreenOn
         )
@@ -65,6 +67,9 @@ class SettingsRepository @Inject constructor(
 
     suspend fun setDefaultCooldownBeats(value: Int) =
         edit { it[Keys.COOLDOWN_BEATS] = value }
+
+    suspend fun setPromptLeadMs(value: Int) =
+        edit { it[Keys.PROMPT_LEAD_MS] = value.coerceIn(300, 2_500) }
 
     suspend fun setTtsSpeed(value: Float) =
         edit { it[Keys.TTS_SPEED] = value }

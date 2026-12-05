@@ -2,6 +2,7 @@ package com.lyricprompter
 
 import android.Manifest
 import android.os.Bundle
+import android.view.KeyEvent
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -15,6 +16,7 @@ import androidx.core.content.PermissionChecker
 import com.lyricprompter.audio.routing.AudioRouter
 import com.lyricprompter.diagnostics.DiagnosticLogger
 import com.lyricprompter.ui.navigation.LyricPrompterNavHost
+import com.lyricprompter.ui.perform.PerformKeyEventBus
 import com.lyricprompter.ui.theme.LyricPrompterTheme
 import dagger.hilt.android.AndroidEntryPoint
 import javax.inject.Inject
@@ -28,6 +30,9 @@ class MainActivity : ComponentActivity() {
     @Inject
     lateinit var diagnosticLogger: DiagnosticLogger
 
+    @Inject
+    lateinit var performKeyEventBus: PerformKeyEventBus
+
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { /* Permissions handled */ }
@@ -36,7 +41,6 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
 
-        // Request permissions on app startup
         requestRequiredPermissions()
 
         setContent {
@@ -54,17 +58,17 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (performKeyEventBus.handleKeyEvent(event)) {
+            return true
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
     private fun requestRequiredPermissions() {
         val permissionsToRequest = mutableListOf<String>()
 
-        // Microphone permission for voice recognition
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
-            != PermissionChecker.PERMISSION_GRANTED
-        ) {
-            permissionsToRequest.add(Manifest.permission.RECORD_AUDIO)
-        }
-
-        // Bluetooth permission for audio routing (Android 12+)
+        // Bluetooth permission for earpiece detection (Android 12+)
         if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
             if (ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT)
                 != PermissionChecker.PERMISSION_GRANTED

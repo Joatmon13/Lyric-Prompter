@@ -66,21 +66,15 @@ fun SettingsScreen(
     // Persisted settings (DataStore). Sliders keep local state during a drag and
     // persist on release; re-seeded via remember(key) when the stored value changes.
     val settings by viewModel.settings.collectAsStateWithLifecycle()
-    var triggerSlider by remember(settings.defaultTriggerPercent) {
-        mutableFloatStateOf(settings.defaultTriggerPercent.toFloat())
-    }
     var promptWordsSlider by remember(settings.defaultPromptWords) {
         mutableFloatStateOf(settings.defaultPromptWords.toFloat())
     }
-    var cooldownSlider by remember(settings.defaultCooldownBeats) {
-        mutableFloatStateOf(settings.defaultCooldownBeats.toFloat())
+    var leadTimeSlider by remember(settings.promptLeadMs) {
+        mutableFloatStateOf(settings.promptLeadMs / 1000f)
     }
     var ttsSlider by remember(settings.ttsSpeed) {
         mutableFloatStateOf(settings.ttsSpeed)
     }
-
-    // Phone mic setting - stored via AudioRouter (already persisted in prefs)
-    var usePhoneMic by remember { mutableStateOf(audioRouter.usePhoneMic) }
 
     // Check DND permission - refresh when returning to screen
     var isDndGranted by remember { mutableStateOf(checkDndPermission(context)) }
@@ -117,22 +111,12 @@ fun SettingsScreen(
             // Default Settings Section
             SettingsSection(title = stringResource(R.string.settings_defaults)) {
                 SliderSetting(
-                    label = stringResource(R.string.settings_default_trigger),
-                    value = triggerSlider,
-                    onValueChange = { triggerSlider = it },
-                    onValueChangeFinished = { viewModel.setDefaultTriggerPercent(triggerSlider.toInt()) },
-                    valueRange = 40f..90f,
-                    steps = 9,
-                    valueDisplay = "${triggerSlider.toInt()}%"
-                )
-
-                SliderSetting(
                     label = stringResource(R.string.settings_default_prompt_words),
                     value = promptWordsSlider,
                     onValueChange = { promptWordsSlider = it },
                     onValueChangeFinished = { viewModel.setDefaultPromptWords(promptWordsSlider.toInt()) },
-                    valueRange = 0f..6f,
-                    steps = 5,
+                    valueRange = 0f..10f,
+                    steps = 9,
                     valueDisplay = if (promptWordsSlider.toInt() == 0) {
                         stringResource(R.string.settings_prompt_words_full_line)
                     } else {
@@ -152,14 +136,16 @@ fun SettingsScreen(
             // Timing Section
             SettingsSection(title = stringResource(R.string.settings_timing)) {
                 SliderSettingWithDescription(
-                    label = stringResource(R.string.settings_default_cooldown_beats),
-                    description = stringResource(R.string.settings_default_cooldown_beats_description),
-                    value = cooldownSlider,
-                    onValueChange = { cooldownSlider = it },
-                    onValueChangeFinished = { viewModel.setDefaultCooldownBeats(cooldownSlider.toInt()) },
-                    valueRange = 1f..8f,
-                    steps = 6,
-                    valueDisplay = "${cooldownSlider.toInt()} beats"
+                    label = "Prompt Lead Time",
+                    description = "How early before each line the cue finishes speaking (increase if Bluetooth feels late)",
+                    value = leadTimeSlider,
+                    onValueChange = { leadTimeSlider = it },
+                    onValueChangeFinished = {
+                        viewModel.setPromptLeadMs((leadTimeSlider * 1000f).toInt())
+                    },
+                    valueRange = 0.3f..2.5f,
+                    steps = 21,
+                    valueDisplay = String.format("%.1fs", leadTimeSlider)
                 )
             }
 
@@ -167,18 +153,6 @@ fun SettingsScreen(
 
             // Audio Section
             SettingsSection(title = stringResource(R.string.settings_audio)) {
-                SwitchSettingWithDescription(
-                    label = stringResource(R.string.settings_use_phone_mic),
-                    description = stringResource(R.string.settings_use_phone_mic_description),
-                    checked = usePhoneMic,
-                    onCheckedChange = {
-                        usePhoneMic = it
-                        audioRouter.usePhoneMic = it
-                    }
-                )
-
-                Spacer(modifier = Modifier.height(8.dp))
-
                 SliderSetting(
                     label = stringResource(R.string.settings_tts_speed),
                     value = ttsSlider,

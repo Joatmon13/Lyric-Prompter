@@ -208,4 +208,33 @@ class ProcessLyricsUseCaseTest {
         assertEquals(2, reprocessed.lines.size)
         assertEquals("New line one", reprocessed.lines[0].text)
     }
+
+    // --- LRC synced timestamp parsing ---
+
+    @Test
+    fun `process extracts LRC timestamps and strips them from display text`() {
+        val lrc = """
+            [00:12.50] Old man look at my life
+            [00:18.00] I'm a lot like you were
+            [01:02.345] Twenty four and there's so much more
+        """.trimIndent()
+
+        val song = useCase.process(lrc, "Old Man", "Neil Young", promptWordCount = 4)
+
+        assertEquals(3, song.lines.size)
+        assertTrue(song.hasSyncedTimestamps)
+        assertEquals(12_500L, song.lines[0].startTimeMs)
+        assertEquals("Old man look at my life", song.lines[0].text)
+        assertEquals("I'm a lot like", song.lines[0].promptText)
+        assertEquals(18_000L, song.lines[1].startTimeMs)
+        assertEquals(62_345L, song.lines[2].startTimeMs)
+    }
+
+    @Test
+    fun `plain lyrics have null timestamps and hasSyncedTimestamps is false`() {
+        val song = useCase.process("Line one\nLine two", "Plain", "Artist")
+        assertFalse(song.hasSyncedTimestamps)
+        assertNull(song.lines[0].startTimeMs)
+        assertNull(song.lines[1].startTimeMs)
+    }
 }

@@ -1,9 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
-    <!-- Microphone for voice recognition -->
-    <uses-permission android:name="android.permission.RECORD_AUDIO" />
-
     <!-- Internet for lyrics search -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
@@ -17,10 +14,6 @@
 
     <!-- Audio routing to Bluetooth -->
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
-
-    <!-- Foreground service for performance mode -->
-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
 
     <!-- Do Not Disturb access for silencing notifications during performance -->
     <uses-permission android:name="android.permission.ACCESS_NOTIFICATION_POLICY" />

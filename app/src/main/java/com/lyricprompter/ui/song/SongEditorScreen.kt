@@ -1,5 +1,6 @@
 package com.lyricprompter.ui.song
 
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -18,6 +19,7 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExposedDropdownMenuBox
 import androidx.compose.material3.ExposedDropdownMenuDefaults
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -273,15 +275,6 @@ fun SongEditorScreen(
                 )
             }
 
-            SliderSetting(
-                label = stringResource(R.string.editor_trigger_percent),
-                value = triggerPercent,
-                onValueChange = { triggerPercent = it },
-                valueRange = 20f..90f,
-                steps = 13,
-                valueDisplay = "${triggerPercent.toInt()}%"
-            )
-
             // Full Line toggle with conditional word count slider
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -343,6 +336,8 @@ private fun KeyDropdown(
     modifier: Modifier = Modifier
 ) {
     var expanded by remember { mutableStateOf(false) }
+    var showMinor by remember(selectedKey) { mutableStateOf(selectedKey?.endsWith("m") == true) }
+    val keysToShow = if (showMinor) Song.MINOR_KEYS else Song.MAJOR_KEYS
 
     ExposedDropdownMenuBox(
         expanded = expanded,
@@ -361,6 +356,25 @@ private fun KeyDropdown(
             expanded = expanded,
             onDismissRequest = { expanded = false }
         ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                FilterChip(
+                    selected = !showMinor,
+                    onClick = { showMinor = false },
+                    label = { Text("Major") },
+                    modifier = Modifier.weight(1f)
+                )
+                FilterChip(
+                    selected = showMinor,
+                    onClick = { showMinor = true },
+                    label = { Text("Minor") },
+                    modifier = Modifier.weight(1f)
+                )
+            }
             DropdownMenuItem(
                 text = { Text("None") },
                 onClick = {
@@ -368,7 +382,7 @@ private fun KeyDropdown(
                     expanded = false
                 }
             )
-            Song.KEYS.forEach { key ->
+            keysToShow.forEach { key ->
                 DropdownMenuItem(
                     text = { Text(key) },
                     onClick = {

@@ -1,6 +1,5 @@
 package com.lyricprompter.ui.perform
 
-import android.Manifest
 import android.app.Activity
 import android.content.BroadcastReceiver
 import android.content.Context
@@ -10,29 +9,24 @@ import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.view.WindowManager
 import androidx.activity.compose.BackHandler
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.togetherWith
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -40,6 +34,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -49,8 +46,11 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -62,16 +62,19 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
-import androidx.core.content.ContextCompat
-import androidx.core.content.PermissionChecker
+import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.delay
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.lyricprompter.R
 import com.lyricprompter.domain.model.PerformanceStatus
+import com.lyricprompter.tracking.PrompterMode
 import com.lyricprompter.ui.theme.PerformanceAccent
 import com.lyricprompter.ui.theme.PerformanceBackground
 import com.lyricprompter.ui.theme.PerformanceCountIn
@@ -79,6 +82,7 @@ import com.lyricprompter.ui.theme.PerformanceListening
 import com.lyricprompter.ui.theme.PerformanceReady
 import com.lyricprompter.ui.theme.PerformanceText
 import com.lyricprompter.ui.theme.PerformanceTypography
+import kotlin.math.roundToInt
 
 @Composable
 fun PerformScreen(
@@ -90,24 +94,23 @@ fun PerformScreen(
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val context = LocalContext.current
 
-    // Keep screen on during performance
+    // Keep screen on and enable hardware key capture while on PerformScreen
     DisposableEffect(Unit) {
         val activity = context as? Activity
         activity?.window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        viewModel.setScreenActive(true)
         onDispose {
+            viewModel.setScreenActive(false)
             activity?.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         }
     }
 
-    // Check Bluetooth connection status
     val isBluetoothConnected = remember {
         mutableStateOf(checkBluetoothConnected(context))
     }
 
-    // Check volume level (0-100) - dynamically updated
     var volumePercent by remember { mutableStateOf(getVolumePercent(context)) }
 
-    // Listen for volume changes
     DisposableEffect(context) {
         val volumeReceiver = object : BroadcastReceiver() {
             override fun onReceive(ctx: Context?, intent: Intent?) {
@@ -118,34 +121,11 @@ fun PerformScreen(
         }
         val filter = IntentFilter("android.media.VOLUME_CHANGED_ACTION")
         context.registerReceiver(volumeReceiver, filter)
-
         onDispose {
             context.unregisterReceiver(volumeReceiver)
         }
     }
 
-    // Permission state
-    var hasAudioPermission by remember {
-        mutableStateOf(
-            ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
-                PermissionChecker.PERMISSION_GRANTED
-        )
-    }
-
-    val permissionLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestPermission()
-    ) { isGranted ->
-        hasAudioPermission = isGranted
-    }
-
-    // Request permission on first load
-    LaunchedEffect(Unit) {
-        if (!hasAudioPermission) {
-            permissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-        }
-    }
-
-    // Handle back button
     BackHandler {
         viewModel.stop()
         onBackClick()
@@ -155,97 +135,43 @@ fun PerformScreen(
         modifier = modifier
             .fillMaxSize()
             .background(PerformanceBackground)
-            .statusBarsPadding()  // Respect system bars / camera notch
+            .statusBarsPadding()
     ) {
-        if (!hasAudioPermission) {
-            // Show permission required message
-            PermissionRequiredContent(
-                onRequestPermission = { permissionLauncher.launch(Manifest.permission.RECORD_AUDIO) },
+        when (val state = uiState) {
+            is PerformUiState.Loading -> LoadingContent()
+            is PerformUiState.Error -> ErrorContent(
+                message = state.message,
                 onBackClick = onBackClick
             )
-        } else {
-            when (val state = uiState) {
-                is PerformUiState.Loading -> {
-                    LoadingContent()
+            is PerformUiState.Ready -> PerformContent(
+                state = state,
+                isBluetoothConnected = isBluetoothConnected.value,
+                volumePercent = volumePercent,
+                onStart = viewModel::start,
+                onStop = {
+                    viewModel.stop()
+                    onBackClick()
+                },
+                onRestart = viewModel::restart,
+                onAdvance = viewModel::advanceManually,
+                onStepBack = viewModel::stepBack,
+                onTogglePause = viewModel::togglePause,
+                onToggleMode = viewModel::toggleMode,
+                onTogglePromptLength = viewModel::togglePromptLength,
+                onToggleVolumeCapture = viewModel::toggleVolumeKeyCapture,
+                onNextSong = viewModel::nextSetlistSong,
+                onBackClick = {
+                    viewModel.stop()
+                    onBackClick()
                 }
-                is PerformUiState.Error -> {
-                    ErrorContent(
-                        message = state.message,
-                        onBackClick = onBackClick
-                    )
-                }
-                is PerformUiState.Ready -> {
-                    PerformContent(
-                        state = state,
-                        isBluetoothConnected = isBluetoothConnected.value,
-                        volumePercent = volumePercent,
-                        onStart = viewModel::start,
-                        onStop = {
-                            viewModel.stop()
-                            onBackClick()
-                        },
-                        onRestart = viewModel::restart,
-                        onAdvance = viewModel::advanceManually,
-                        onBackClick = {
-                            viewModel.stop()
-                            onBackClick()
-                        }
-                    )
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun PermissionRequiredContent(
-    onRequestPermission: () -> Unit,
-    onBackClick: () -> Unit
-) {
-    Box(
-        modifier = Modifier.fillMaxSize(),
-        contentAlignment = Alignment.Center
-    ) {
-        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-            Text(
-                text = "Microphone Permission Required",
-                style = PerformanceTypography.status,
-                color = PerformanceAccent
             )
-            Spacer(modifier = Modifier.height(8.dp))
-            Text(
-                text = "The app needs microphone access to listen to your singing and provide prompts.",
-                style = PerformanceTypography.status,
-                color = PerformanceText,
-                textAlign = TextAlign.Center,
-                modifier = Modifier.padding(horizontal = 32.dp)
-            )
-            Spacer(modifier = Modifier.height(24.dp))
-            Button(
-                onClick = onRequestPermission,
-                colors = ButtonDefaults.buttonColors(containerColor = PerformanceAccent)
-            ) {
-                Text("Grant Permission")
-            }
-            Spacer(modifier = Modifier.height(16.dp))
-            Button(
-                onClick = onBackClick,
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = PerformanceText.copy(alpha = 0.3f)
-                )
-            ) {
-                Text("Go Back")
-            }
         }
     }
 }
 
 @Composable
 private fun LoadingContent() {
-    Box(
-        modifier = Modifier.fillMaxSize(),
-        contentAlignment = Alignment.Center
-    ) {
+    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
             CircularProgressIndicator(color = PerformanceAccent)
             Spacer(modifier = Modifier.height(16.dp))
@@ -259,14 +185,8 @@ private fun LoadingContent() {
 }
 
 @Composable
-private fun ErrorContent(
-    message: String,
-    onBackClick: () -> Unit
-) {
-    Box(
-        modifier = Modifier.fillMaxSize(),
-        contentAlignment = Alignment.Center
-    ) {
+private fun ErrorContent(message: String, onBackClick: () -> Unit) {
+    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
             Text(
                 text = stringResource(R.string.error),
@@ -296,20 +216,25 @@ private fun PerformContent(
     onStop: () -> Unit,
     onRestart: () -> Unit,
     onAdvance: () -> Unit,
+    onStepBack: () -> Unit,
+    onTogglePause: () -> Unit,
+    onToggleMode: () -> Unit,
+    onTogglePromptLength: () -> Unit,
+    onToggleVolumeCapture: () -> Unit,
+    onNextSong: () -> Unit,
     onBackClick: () -> Unit
 ) {
-    val performanceState = state.state
-    val song = performanceState.song
-    val isListening = performanceState.status is PerformanceStatus.Listening
+    val perf = state.state
+    val song = perf.song
+    val isActive = perf.status is PerformanceStatus.Playing || perf.status is PerformanceStatus.Paused
 
     Box(modifier = Modifier.fillMaxSize()) {
-        // Main content column
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(24.dp)
         ) {
-            // Top bar with close button and song info
+            // Top bar
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -329,29 +254,96 @@ private fun PerformContent(
                         style = PerformanceTypography.status,
                         color = PerformanceText
                     )
-                    song.displayKey?.let { key ->
-                        Text(
-                            text = key,
-                            style = PerformanceTypography.songKey,
-                            color = PerformanceAccent
-                        )
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        song.displayKey?.let { key ->
+                            Text(
+                                text = key,
+                                style = PerformanceTypography.songKey,
+                                color = PerformanceAccent
+                            )
+                        }
+                        perf.setlistPositionLabel?.let { pos ->
+                            Text(
+                                text = pos,
+                                style = PerformanceTypography.status,
+                                color = PerformanceText.copy(alpha = 0.6f)
+                            )
+                        }
                     }
                 }
 
-                // Spacer to balance layout (close button on left, empty on right)
-                Spacer(modifier = Modifier.size(48.dp))
+                if (perf.hasNextSongInSetlist) {
+                    OutlinedButton(onClick = onNextSong) {
+                        Text("Next", color = PerformanceText)
+                    }
+                } else {
+                    Spacer(modifier = Modifier.size(48.dp))
+                }
             }
 
-            Spacer(modifier = Modifier.height(32.dp))
+            // Mode & trigger pills
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                val modeLabel = when {
+                    !song.hasSyncedTimestamps -> "Manual (unsynced)"
+                    perf.mode == PrompterMode.AUTO -> {
+                        val pct = (perf.tempoScale * 100).roundToInt()
+                        if (pct == 100) "Auto Sync" else "Auto Sync (${pct}%)"
+                    }
+                    else -> "Manual"
+                }
+                FilterChip(
+                    selected = perf.mode == PrompterMode.AUTO,
+                    onClick = onToggleMode,
+                    enabled = song.hasSyncedTimestamps,
+                    label = { Text(modeLabel) },
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = PerformanceListening.copy(alpha = 0.25f),
+                        selectedLabelColor = PerformanceListening,
+                        labelColor = PerformanceText.copy(alpha = 0.8f)
+                    )
+                )
 
-            // Main content area. During listening the whole area is a large
-            // tap target to manually advance a line when recognition falls behind.
+                FilterChip(
+                    selected = song.promptWordCount == 0,
+                    onClick = onTogglePromptLength,
+                    label = { Text(if (song.promptWordCount == 0) "Full Line" else "${song.promptWordCount} Words") },
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = PerformanceAccent.copy(alpha = 0.25f),
+                        selectedLabelColor = PerformanceAccent,
+                        labelColor = PerformanceText.copy(alpha = 0.8f)
+                    )
+                )
+
+                FilterChip(
+                    selected = perf.captureVolumeKeys,
+                    onClick = onToggleVolumeCapture,
+                    label = { Text(if (perf.captureVolumeKeys) "BT Button" else "Pedal") },
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = PerformanceAccent.copy(alpha = 0.25f),
+                        selectedLabelColor = PerformanceAccent,
+                        labelColor = PerformanceText.copy(alpha = 0.8f)
+                    )
+                )
+            }
+
+            Spacer(modifier = Modifier.height(16.dp))
+
+            // Main lyrics tap area
             Box(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
                     .then(
-                        if (isListening) {
+                        if (isActive) {
                             Modifier.clickable(
                                 interactionSource = remember { MutableInteractionSource() },
                                 indication = null,
@@ -362,82 +354,85 @@ private fun PerformContent(
                 contentAlignment = Alignment.Center
             ) {
                 AnimatedContent(
-                    targetState = performanceState.status,
+                    targetState = perf.status,
                     transitionSpec = { fadeIn() togetherWith fadeOut() },
                     label = "status"
                 ) { status ->
                     when (status) {
-                        is PerformanceStatus.Ready -> {
-                            ReadyContent(onStart = onStart)
-                        }
-                        is PerformanceStatus.CountIn -> {
-                            CountInContent(
-                                currentBar = status.currentBar,
-                                totalBars = status.totalBars,
-                                currentBeatInBar = status.currentBeatInBar,
-                                beatsPerBar = status.beatsPerBar,
-                                barsRemaining = status.barsRemaining
-                            )
-                        }
-                        is PerformanceStatus.Listening -> {
-                            ListeningContent(
-                                currentLineIndex = performanceState.currentLineIndex,
-                                totalLines = song.lineCount,
-                                currentLineText = song.lines.getOrNull(performanceState.currentLineIndex)?.text,
-                                currentLineWords = song.lines.getOrNull(performanceState.currentLineIndex)?.words ?: emptyList(),
-                                nextLineText = song.lines.getOrNull(performanceState.currentLineIndex + 1)?.text,
-                                recognizedWords = performanceState.recognizedWords,
-                                lineConfidence = performanceState.lineConfidence
-                            )
-                        }
-                        is PerformanceStatus.Paused -> {
-                            Text(
-                                text = "Paused",
-                                style = PerformanceTypography.status,
-                                color = PerformanceAccent
-                            )
-                        }
-                        is PerformanceStatus.Finished -> {
-                            FinishedContent(
-                                onRestart = onRestart,
-                                onClose = onStop
-                            )
-                        }
+                        is PerformanceStatus.Ready -> ReadyContent(
+                            isPreparingAudio = perf.isPreparingAudio,
+                            onStart = onStart
+                        )
+                        is PerformanceStatus.CountIn -> CountInContent(
+                            currentBar = status.currentBar,
+                            totalBars = status.totalBars,
+                            currentBeatInBar = status.currentBeatInBar,
+                            beatsPerBar = status.beatsPerBar,
+                            barsRemaining = status.barsRemaining
+                        )
+                        is PerformanceStatus.Playing, is PerformanceStatus.Paused -> PlayingContent(
+                            lines = song.lines.map { it.text },
+                            currentLineIndex = perf.currentLineIndex,
+                            isPaused = status is PerformanceStatus.Paused,
+                            nextCueCountdownSec = perf.nextCueCountdownSec,
+                            breakBannerLabel = perf.breakBannerLabel,
+                            bpm = song.bpm,
+                            beatsPerBar = song.beatsPerBar,
+                            tempoScale = perf.tempoScale,
+                            onAdvance = onAdvance
+                        )
+                        is PerformanceStatus.Finished -> FinishedContent(
+                            hasNextSong = perf.hasNextSongInSetlist,
+                            onNextSong = onNextSong,
+                            onRestart = onRestart,
+                            onClose = onStop
+                        )
                     }
                 }
             }
 
-            // Bottom area with Bluetooth indicator and controls
+            // Bottom area
             Column(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                // Bluetooth indicator at bottom (centered)
                 BluetoothIndicator(isConnected = isBluetoothConnected)
 
-                Spacer(modifier = Modifier.height(16.dp))
-
-                // Bottom controls (stop button during listening)
-                if (performanceState.status is PerformanceStatus.Listening) {
+                if (isActive) {
+                    Spacer(modifier = Modifier.height(8.dp))
                     Text(
                         text = stringResource(R.string.perform_tap_to_advance),
                         style = PerformanceTypography.status,
                         color = PerformanceText.copy(alpha = 0.5f)
                     )
-                    Spacer(modifier = Modifier.height(8.dp))
-                    Button(
-                        onClick = onStop,
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = PerformanceAccent
-                        )
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text(stringResource(R.string.perform_stop))
+                        OutlinedButton(onClick = onStepBack) {
+                            Text("-1 Line", color = PerformanceText)
+                        }
+                        if (perf.mode == PrompterMode.AUTO) {
+                            OutlinedButton(onClick = onTogglePause) {
+                                Text(
+                                    text = if (perf.status is PerformanceStatus.Paused) "Resume" else "Pause",
+                                    color = PerformanceText
+                                )
+                            }
+                        }
+                        Button(
+                            onClick = onStop,
+                            colors = ButtonDefaults.buttonColors(containerColor = PerformanceAccent)
+                        ) {
+                            Text(stringResource(R.string.perform_stop))
+                        }
                     }
                 }
             }
         }
 
-        // Volume indicator on right edge (positioned near physical volume buttons)
+        // Volume bar on right edge
         Box(
             modifier = Modifier
                 .align(Alignment.CenterEnd)
@@ -449,19 +444,17 @@ private fun PerformContent(
 }
 
 @Composable
-private fun ReadyContent(onStart: () -> Unit) {
+private fun ReadyContent(isPreparingAudio: Boolean, onStart: () -> Unit) {
     Column(horizontalAlignment = Alignment.CenterHorizontally) {
         Text(
-            text = stringResource(R.string.perform_ready),
+            text = if (isPreparingAudio) "Preparing cues..." else stringResource(R.string.perform_ready),
             style = PerformanceTypography.status,
             color = PerformanceReady
         )
         Spacer(modifier = Modifier.height(32.dp))
         Button(
             onClick = onStart,
-            colors = ButtonDefaults.buttonColors(
-                containerColor = PerformanceReady
-            ),
+            colors = ButtonDefaults.buttonColors(containerColor = PerformanceReady),
             modifier = Modifier.size(120.dp)
         ) {
             Icon(
@@ -474,6 +467,181 @@ private fun ReadyContent(onStart: () -> Unit) {
 }
 
 @Composable
+private fun PlayingContent(
+    lines: List<String>,
+    currentLineIndex: Int,
+    isPaused: Boolean,
+    nextCueCountdownSec: Int? = null,
+    breakBannerLabel: String? = null,
+    bpm: Int? = null,
+    beatsPerBar: Int = 4,
+    tempoScale: Float = 1.0f,
+    onAdvance: () -> Unit = {}
+) {
+    val listState = rememberLazyListState()
+    val isTablet = LocalConfiguration.current.screenWidthDp >= 600
+    val activeFontSize = if (isTablet) 44.sp else 30.sp
+    val activeLineHeight = if (isTablet) 54.sp else 38.sp
+    val upcomingFontSize = if (isTablet) 28.sp else 20.sp
+    val upcomingLineHeight = if (isTablet) 36.sp else 26.sp
+
+    LaunchedEffect(currentLineIndex) {
+        if (lines.isNotEmpty()) {
+            val target = currentLineIndex.coerceIn(0, lines.lastIndex)
+            listState.animateScrollToItem(index = target, scrollOffset = -40)
+        }
+    }
+
+    Column(
+        modifier = Modifier.fillMaxSize(),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        // Silent visual metronome (shown when song has a BPM)
+        if (bpm != null && bpm > 0) {
+            VisualMetronomeBar(
+                bpm = bpm,
+                beatsPerBar = beatsPerBar,
+                tempoScale = tempoScale,
+                isPaused = isPaused
+            )
+            Spacer(modifier = Modifier.height(10.dp))
+        }
+
+        // Status / countdown line
+        Text(
+            text = when {
+                isPaused -> "Paused — Line ${currentLineIndex + 1} of ${lines.size}"
+                breakBannerLabel != null && nextCueCountdownSec != null ->
+                    "$breakBannerLabel  •  Next cue in ${nextCueCountdownSec}s"
+                nextCueCountdownSec != null ->
+                    "Line ${currentLineIndex + 1} of ${lines.size}  •  Next cue in ${nextCueCountdownSec}s"
+                else -> stringResource(R.string.perform_line_of, currentLineIndex + 1, lines.size)
+            },
+            style = PerformanceTypography.status,
+            color = when {
+                isPaused -> PerformanceAccent
+                breakBannerLabel != null -> PerformanceCountIn
+                else -> PerformanceListening
+            }
+        )
+
+        // Prominent pill banner during Intro or Instrumental / Solo breaks
+        if (breakBannerLabel != null && nextCueCountdownSec != null) {
+            Spacer(modifier = Modifier.height(10.dp))
+            Box(
+                modifier = Modifier
+                    .background(
+                        color = PerformanceCountIn.copy(alpha = 0.18f),
+                        shape = RoundedCornerShape(20.dp)
+                    )
+                    .padding(horizontal = 16.dp, vertical = 6.dp)
+            ) {
+                Text(
+                    text = "$breakBannerLabel (${nextCueCountdownSec}s) — tap to skip",
+                    style = PerformanceTypography.status,
+                    color = PerformanceCountIn
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.height(16.dp))
+
+        // Scrolling karaoke-style lyric list (active line highlighted, next lines dimmed below)
+        LazyColumn(
+            state = listState,
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = onAdvance
+                ),
+            contentPadding = PaddingValues(top = 24.dp, bottom = 140.dp, start = 12.dp, end = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(if (isTablet) 24.dp else 18.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            itemsIndexed(lines) { index, lineText ->
+                val isIntroWaiting = breakBannerLabel == "Intro"
+                val isActive = !isIntroWaiting && index == currentLineIndex
+                val isNext = (isIntroWaiting && index == 0) || (!isIntroWaiting && index == currentLineIndex + 1)
+                val isPast = !isIntroWaiting && index < currentLineIndex
+
+                val textColor = when {
+                    isActive -> PerformanceText
+                    isNext -> PerformanceText.copy(alpha = 0.65f)
+                    isPast -> PerformanceText.copy(alpha = 0.18f)
+                    else -> PerformanceText.copy(alpha = 0.35f)
+                }
+
+                Text(
+                    text = lineText,
+                    fontSize = if (isActive) activeFontSize else upcomingFontSize,
+                    lineHeight = if (isActive) activeLineHeight else upcomingLineHeight,
+                    fontWeight = if (isActive) FontWeight.Bold else FontWeight.Normal,
+                    color = textColor,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun VisualMetronomeBar(
+    bpm: Int,
+    beatsPerBar: Int,
+    tempoScale: Float,
+    isPaused: Boolean
+) {
+    val effectiveBpm = (bpm * tempoScale).roundToInt().coerceIn(30, 260)
+    val intervalMs = (60_000L / effectiveBpm).coerceIn(200L, 2_000L)
+    val totalBeats = beatsPerBar.coerceIn(2, 8)
+    var currentBeat by remember { mutableStateOf(0) }
+
+    LaunchedEffect(intervalMs, totalBeats, isPaused) {
+        if (isPaused) return@LaunchedEffect
+        while (true) {
+            delay(intervalMs)
+            currentBeat = (currentBeat + 1) % totalBeats
+        }
+    }
+
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        repeat(totalBeats) { beat ->
+            val isActive = !isPaused && beat == currentBeat
+            val isDownbeat = beat == 0
+            val dotSize = when {
+                isActive && isDownbeat -> 16.dp
+                isActive -> 13.dp
+                isDownbeat -> 11.dp
+                else -> 9.dp
+            }
+            val dotColor = when {
+                isActive && isDownbeat -> PerformanceAccent
+                isActive -> PerformanceListening
+                else -> PerformanceText.copy(alpha = 0.22f)
+            }
+            Box(
+                modifier = Modifier
+                    .size(dotSize)
+                    .background(color = dotColor, shape = CircleShape)
+            )
+        }
+        Spacer(modifier = Modifier.width(4.dp))
+        Text(
+            text = "$effectiveBpm BPM",
+            style = PerformanceTypography.status,
+            color = PerformanceText.copy(alpha = 0.55f)
+        )
+    }
+}
+
+@Composable
 private fun CountInContent(
     currentBar: Int,
     totalBars: Int,
@@ -481,25 +649,18 @@ private fun CountInContent(
     beatsPerBar: Int,
     barsRemaining: Int
 ) {
-    // Calculate overall progress (0.0 to 1.0)
     val totalBeats = totalBars * beatsPerBar
     val currentBeatPosition = (currentBar - 1) * beatsPerBar + currentBeatInBar
     val progress = currentBeatPosition.toFloat() / totalBeats.toFloat()
-
-    // Beat words for display
     val beatWords = listOf("one", "two", "three", "four", "five", "six", "seven", "eight")
 
     Column(horizontalAlignment = Alignment.CenterHorizontally) {
-        // Large countdown number (bars remaining: 3 -> 2 -> 1)
         Text(
             text = barsRemaining.toString(),
             style = PerformanceTypography.countDown,
             color = PerformanceCountIn
         )
-
         Spacer(modifier = Modifier.height(16.dp))
-
-        // Beat dots - visual metronome with word labels
         Row(
             horizontalArrangement = Arrangement.spacedBy(16.dp),
             modifier = Modifier.padding(vertical = 24.dp)
@@ -511,10 +672,9 @@ private fun CountInContent(
                 val isDownbeat = beatNumber == 1
                 val beatWord = beatWords.getOrElse(beatIndex) { beatNumber.toString() }
 
-                // Animate current beat
                 val infiniteTransition = rememberInfiniteTransition(label = "beat_$beatNumber")
                 val scale by infiniteTransition.animateFloat(
-                    initialValue = if (isCurrentBeat) 1f else 1f,
+                    initialValue = 1f,
                     targetValue = if (isCurrentBeat) 1.3f else 1f,
                     animationSpec = infiniteRepeatable(
                         animation = tween(durationMillis = 150),
@@ -540,10 +700,7 @@ private fun CountInContent(
                         Text(
                             text = beatNumber.toString(),
                             style = PerformanceTypography.status,
-                            color = when {
-                                isCurrentBeat || isPastBeat -> PerformanceBackground
-                                else -> PerformanceText.copy(alpha = 0.5f)
-                            }
+                            color = if (isCurrentBeat || isPastBeat) PerformanceBackground else PerformanceText.copy(alpha = 0.5f)
                         )
                     }
                     Spacer(modifier = Modifier.height(4.dp))
@@ -559,297 +716,62 @@ private fun CountInContent(
                 }
             }
         }
-
         Spacer(modifier = Modifier.height(24.dp))
-
-        // Progress bar - visual time remaining indicator
         Box(
             modifier = Modifier
                 .fillMaxWidth(0.7f)
                 .height(8.dp)
-                .background(
-                    color = PerformanceText.copy(alpha = 0.2f),
-                    shape = RoundedCornerShape(4.dp)
-                )
+                .background(PerformanceText.copy(alpha = 0.2f), RoundedCornerShape(4.dp))
         ) {
             Box(
                 modifier = Modifier
                     .fillMaxWidth(progress)
                     .height(8.dp)
-                    .background(
-                        color = PerformanceCountIn,
-                        shape = RoundedCornerShape(4.dp)
-                    )
+                    .background(PerformanceCountIn, RoundedCornerShape(4.dp))
             )
-        }
-
-        Spacer(modifier = Modifier.height(16.dp))
-
-        // Simple text indicator
-        Text(
-            text = if (barsRemaining > 1) "Get ready..." else "Starting!",
-            style = PerformanceTypography.status,
-            color = PerformanceText.copy(alpha = 0.7f)
-        )
-    }
-}
-
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-private fun ListeningContent(
-    currentLineIndex: Int,
-    totalLines: Int,
-    currentLineText: String?,
-    currentLineWords: List<String>,
-    nextLineText: String?,
-    recognizedWords: List<String>,
-    lineConfidence: Float
-) {
-    // Get last few recognized words for display
-    val recentWords = recognizedWords.takeLast(8)
-
-    Column(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalAlignment = Alignment.CenterHorizontally
-    ) {
-        // Status with microphone indicator
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.Center
-        ) {
-            // Pulsing microphone indicator
-            PulsingMicIndicator()
-            Spacer(modifier = Modifier.width(8.dp))
-            Text(
-                text = stringResource(R.string.perform_line_of, currentLineIndex + 1, totalLines),
-                style = PerformanceTypography.status,
-                color = PerformanceListening
-            )
-        }
-
-        Spacer(modifier = Modifier.height(24.dp))
-
-        // Current line with word highlighting
-        if (currentLineText != null && currentLineWords.isNotEmpty()) {
-            HighlightedLine(
-                originalText = currentLineText,
-                lineWords = currentLineWords,
-                recognizedWords = recognizedWords
-            )
-        } else {
-            currentLineText?.let { text ->
-                Text(
-                    text = text,
-                    style = PerformanceTypography.currentLine,
-                    color = PerformanceText,
-                    textAlign = TextAlign.Center,
-                    modifier = Modifier.padding(horizontal = 16.dp)
-                )
-            }
-        }
-
-        Spacer(modifier = Modifier.height(24.dp))
-
-        // Next line preview
-        nextLineText?.let { text ->
-            Text(
-                text = text,
-                style = PerformanceTypography.nextLine,
-                color = PerformanceText.copy(alpha = 0.6f),
-                textAlign = TextAlign.Center,
-                modifier = Modifier.padding(horizontal = 16.dp)
-            )
-        }
-
-        Spacer(modifier = Modifier.height(32.dp))
-
-        // Recognition feedback - show recent recognized words
-        if (recentWords.isNotEmpty()) {
-            RecognitionFeedback(words = recentWords)
-        }
-    }
-}
-
-@Composable
-private fun PulsingMicIndicator() {
-    val infiniteTransition = rememberInfiniteTransition(label = "mic_pulse")
-    val alpha by infiniteTransition.animateFloat(
-        initialValue = 0.4f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 800),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "mic_alpha"
-    )
-    val scale by infiniteTransition.animateFloat(
-        initialValue = 0.85f,
-        targetValue = 1.15f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 800),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "mic_scale"
-    )
-
-    // Pulsing circle with inner dot to indicate recording
-    Box(
-        modifier = Modifier
-            .size((20 * scale).dp)
-            .background(
-                color = PerformanceListening.copy(alpha = alpha * 0.3f),
-                shape = CircleShape
-            )
-            .border(
-                width = 2.dp,
-                color = PerformanceListening.copy(alpha = alpha),
-                shape = CircleShape
-            ),
-        contentAlignment = Alignment.Center
-    ) {
-        // Inner recording dot
-        Box(
-            modifier = Modifier
-                .size(8.dp)
-                .background(
-                    color = PerformanceListening.copy(alpha = alpha),
-                    shape = CircleShape
-                )
-        )
-    }
-}
-
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-private fun HighlightedLine(
-    originalText: String,
-    lineWords: List<String>,
-    recognizedWords: List<String>
-) {
-    // Split original text into words while preserving spacing/punctuation
-    val displayWords = originalText.split(Regex("(?<=\\s)|(?=\\s)")).filter { it.isNotEmpty() }
-
-    // Track which line words have been recognized
-    val recognizedSet = recognizedWords.map { it.lowercase() }.toSet()
-
-    FlowRow(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 16.dp),
-        horizontalArrangement = Arrangement.Center
-    ) {
-        var lineWordIndex = 0
-        displayWords.forEach { word ->
-            val trimmedWord = word.trim()
-            val normalizedWord = trimmedWord.lowercase().replace(Regex("[^a-z0-9']"), "")
-
-            if (trimmedWord.isBlank()) {
-                // Preserve whitespace
-                Text(
-                    text = word,
-                    style = PerformanceTypography.currentLine,
-                    color = PerformanceText
-                )
-            } else {
-                // Check if this word has been recognized
-                val isRecognized = if (lineWordIndex < lineWords.size) {
-                    val lineWord = lineWords[lineWordIndex]
-                    recognizedSet.contains(lineWord)
-                } else {
-                    false
-                }
-
-                Text(
-                    text = word,
-                    style = PerformanceTypography.currentLine,
-                    color = if (isRecognized) PerformanceAccent else PerformanceText.copy(alpha = 0.7f),
-                    modifier = if (isRecognized) {
-                        Modifier
-                            .background(
-                                color = PerformanceAccent.copy(alpha = 0.2f),
-                                shape = RoundedCornerShape(4.dp)
-                            )
-                            .padding(horizontal = 2.dp)
-                    } else {
-                        Modifier
-                    }
-                )
-
-                if (normalizedWord.isNotEmpty()) {
-                    lineWordIndex++
-                }
-            }
-        }
-    }
-}
-
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-private fun RecognitionFeedback(words: List<String>) {
-    Column(
-        horizontalAlignment = Alignment.CenterHorizontally,
-        modifier = Modifier.fillMaxWidth()
-    ) {
-        Text(
-            text = "Heard:",
-            style = PerformanceTypography.status,
-            color = PerformanceText.copy(alpha = 0.5f)
-        )
-        Spacer(modifier = Modifier.height(4.dp))
-        FlowRow(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 32.dp),
-            horizontalArrangement = Arrangement.Center,
-            verticalArrangement = Arrangement.spacedBy(4.dp)
-        ) {
-            words.forEach { word ->
-                Text(
-                    text = word,
-                    style = PerformanceTypography.nextLine,
-                    color = PerformanceListening,
-                    modifier = Modifier
-                        .padding(horizontal = 4.dp)
-                        .border(
-                            width = 1.dp,
-                            color = PerformanceListening.copy(alpha = 0.5f),
-                            shape = RoundedCornerShape(4.dp)
-                        )
-                        .padding(horizontal = 6.dp, vertical = 2.dp)
-                )
-            }
         }
     }
 }
 
 @Composable
 private fun FinishedContent(
+    hasNextSong: Boolean,
+    onNextSong: () -> Unit,
     onRestart: () -> Unit,
     onClose: () -> Unit
 ) {
     Column(horizontalAlignment = Alignment.CenterHorizontally) {
         Text(
             text = stringResource(R.string.perform_finished),
-            style = PerformanceTypography.status,
-            color = PerformanceAccent
+            style = PerformanceTypography.currentLine,
+            color = PerformanceReady
         )
         Spacer(modifier = Modifier.height(32.dp))
+        if (hasNextSong) {
+            Button(
+                onClick = onNextSong,
+                colors = ButtonDefaults.buttonColors(containerColor = PerformanceReady)
+            ) {
+                Icon(Icons.Default.PlayArrow, contentDescription = null)
+                Spacer(modifier = Modifier.width(8.dp))
+                Text("Next Song")
+            }
+            Spacer(modifier = Modifier.height(16.dp))
+        }
         Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
             Button(
                 onClick = onRestart,
                 colors = ButtonDefaults.buttonColors(
-                    containerColor = PerformanceAccent
+                    containerColor = if (hasNextSong) PerformanceText.copy(alpha = 0.25f) else PerformanceReady
                 )
             ) {
                 Icon(Icons.Default.Refresh, contentDescription = null)
-                Spacer(modifier = Modifier.size(8.dp))
-                Text("Again")
+                Spacer(modifier = Modifier.width(8.dp))
+                Text("Play Again")
             }
             Button(
                 onClick = onClose,
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = PerformanceText.copy(alpha = 0.3f)
-                )
+                colors = ButtonDefaults.buttonColors(containerColor = PerformanceText.copy(alpha = 0.3f))
             ) {
                 Text(stringResource(R.string.close))
             }
@@ -859,119 +781,81 @@ private fun FinishedContent(
 
 @Composable
 private fun BluetoothIndicator(isConnected: Boolean) {
-    val connectedColor = Color(0xFF4CAF50)  // Green for connected
-    val disconnectedColor = Color.Red
-
     Row(
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier
             .background(
-                color = if (isConnected)
-                    connectedColor.copy(alpha = 0.3f)
-                else
-                    disconnectedColor.copy(alpha = 0.3f),
-                shape = RoundedCornerShape(20.dp)
+                color = if (isConnected) PerformanceReady.copy(alpha = 0.15f) else PerformanceAccent.copy(alpha = 0.15f),
+                shape = RoundedCornerShape(16.dp)
             )
-            .padding(horizontal = 14.dp, vertical = 8.dp)
+            .padding(horizontal = 12.dp, vertical = 6.dp)
     ) {
-        // Headphone icon represented as a filled/unfilled circle
         Box(
             modifier = Modifier
-                .size(16.dp)
+                .size(8.dp)
                 .background(
-                    color = if (isConnected) connectedColor else disconnectedColor,
+                    color = if (isConnected) PerformanceReady else PerformanceAccent,
                     shape = CircleShape
                 )
         )
         Spacer(modifier = Modifier.width(8.dp))
         Text(
-            text = if (isConnected) "Headphones" else "No Audio",
-            style = PerformanceTypography.nextLine,
-            color = if (isConnected) connectedColor else disconnectedColor
+            text = if (isConnected) "Bluetooth Earpiece" else "Phone Speaker",
+            style = PerformanceTypography.status,
+            color = if (isConnected) PerformanceReady else PerformanceAccent
         )
     }
 }
 
 @Composable
 private fun VolumeIndicator(volumePercent: Int) {
-    val volumeColor = when {
-        volumePercent == 0 -> Color.Red
-        volumePercent < 30 -> Color(0xFFFF9800)  // Orange - low
-        else -> Color(0xFF4CAF50)  // Green - good
-    }
-
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        modifier = Modifier
-            .background(
-                color = volumeColor.copy(alpha = 0.3f),
-                shape = RoundedCornerShape(20.dp)
-            )
-            .padding(horizontal = 10.dp, vertical = 6.dp)
-    ) {
-        // Vertical volume bar
+    Column(horizontalAlignment = Alignment.CenterHorizontally) {
         Box(
             modifier = Modifier
-                .width(8.dp)
-                .height(24.dp)
-                .background(
-                    color = PerformanceText.copy(alpha = 0.2f),
-                    shape = RoundedCornerShape(4.dp)
-                )
+                .width(6.dp)
+                .height(100.dp)
+                .background(PerformanceText.copy(alpha = 0.15f), RoundedCornerShape(3.dp)),
+            contentAlignment = Alignment.BottomCenter
         ) {
             Box(
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .fillMaxHeight(volumePercent / 100f)
-                    .align(Alignment.BottomCenter)
+                    .width(6.dp)
+                    .height((volumePercent.coerceIn(0, 100)).dp)
                     .background(
-                        color = volumeColor,
-                        shape = RoundedCornerShape(4.dp)
+                        color = if (volumePercent < 20) Color.Red else PerformanceAccent,
+                        shape = RoundedCornerShape(3.dp)
                     )
             )
         }
-        Spacer(modifier = Modifier.width(6.dp))
+        Spacer(modifier = Modifier.height(4.dp))
         Text(
             text = "$volumePercent%",
-            style = PerformanceTypography.nextLine,
-            color = volumeColor
+            style = PerformanceTypography.status,
+            color = PerformanceText.copy(alpha = 0.5f)
         )
     }
 }
 
-/**
- * Get current media volume as percentage (0-100).
- */
-private fun getVolumePercent(context: android.content.Context): Int {
+private fun checkBluetoothConnected(context: Context): Boolean {
     return try {
-        val audioManager = context.getSystemService(android.content.Context.AUDIO_SERVICE) as AudioManager
-        val current = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
-        val max = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
-        if (max > 0) (current * 100) / max else 0
-    } catch (e: Exception) {
-        android.util.Log.e("PerformScreen", "Failed to get volume", e)
-        50 // Default to 50% if we can't read it
+        val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).any { device ->
+            device.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
+                device.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                device.type == AudioDeviceInfo.TYPE_BLE_HEADSET
+        }
+    } catch (_: Exception) {
+        false
     }
 }
 
-/**
- * Check if a Bluetooth audio device (headphones/earpiece) is connected.
- */
-private fun checkBluetoothConnected(context: android.content.Context): Boolean {
+private fun getVolumePercent(context: Context): Int {
     return try {
-        val audioManager = context.getSystemService(android.content.Context.AUDIO_SERVICE) as AudioManager
-        val devices = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
-        val bluetoothDevice = devices.find { device ->
-            device.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
-            device.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
-            device.type == AudioDeviceInfo.TYPE_BLE_HEADSET ||
-            device.type == AudioDeviceInfo.TYPE_BLE_SPEAKER
-        }
-        val isConnected = bluetoothDevice != null
-        android.util.Log.i("PerformScreen", "Bluetooth check: connected=$isConnected, device=${bluetoothDevice?.productName}, type=${bluetoothDevice?.type}")
-        isConnected
-    } catch (e: Exception) {
-        android.util.Log.e("PerformScreen", "Bluetooth check failed", e)
-        false
+        val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        val current = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+        val max = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+        if (max > 0) (current * 100) / max else 0
+    } catch (_: Exception) {
+        0
     }
 }

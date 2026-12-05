@@ -1,14 +1,19 @@
 package com.lyricprompter.ui.add
 
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.background
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.text.KeyboardActions
@@ -48,6 +53,7 @@ import com.lyricprompter.data.remote.lyrics.LyricsSearchResult
 @Composable
 fun AddSongScreen(
     modifier: Modifier = Modifier,
+    initialQuery: String = "",
     viewModel: AddSongViewModel = hiltViewModel(),
     onBackClick: () -> Unit,
     onSongAdded: (String) -> Unit,
@@ -55,6 +61,13 @@ fun AddSongScreen(
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val searchQuery by viewModel.searchQuery.collectAsStateWithLifecycle()
+
+    LaunchedEffect(initialQuery) {
+        if (initialQuery.isNotBlank() && searchQuery.isBlank()) {
+            viewModel.updateSearchQuery(initialQuery)
+            viewModel.search()
+        }
+    }
 
     // Handle success state
     LaunchedEffect(uiState) {
@@ -230,12 +243,33 @@ private fun SearchResultItem(
         )
     ) {
         Column(modifier = Modifier.padding(16.dp)) {
-            Text(
-                text = result.title,
-                style = MaterialTheme.typography.titleMedium,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = result.title,
+                    style = MaterialTheme.typography.titleMedium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                if (result.hasSyncedLyrics) {
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "Synced",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        modifier = Modifier
+                            .background(
+                                color = MaterialTheme.colorScheme.primaryContainer,
+                                shape = RoundedCornerShape(6.dp)
+                            )
+                            .padding(horizontal = 8.dp, vertical = 2.dp)
+                    )
+                }
+            }
             Text(
                 text = result.artist,
                 style = MaterialTheme.typography.bodyMedium,

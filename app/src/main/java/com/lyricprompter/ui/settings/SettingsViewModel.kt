@@ -31,6 +31,9 @@ class SettingsViewModel @Inject constructor(
     fun setDefaultCooldownBeats(value: Int) =
         viewModelScope.launch { repository.setDefaultCooldownBeats(value) }
 
+    fun setPromptLeadMs(value: Int) =
+        viewModelScope.launch { repository.setPromptLeadMs(value) }
+
     fun setTtsSpeed(value: Float) =
         viewModelScope.launch { repository.setTtsSpeed(value) }
 
